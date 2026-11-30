@@ -18,8 +18,38 @@ const INDEX_NAMES: Record<string, string> = {
   'sz399001': '深成指数',
 };
 
-// 上次成功获取的指数数据（用于错误时显示）
+// 当日实时价缓存：一次成功实时快照的整行数据 + 缓存日期
+export interface CachedRealtimeQuote extends PriceUpdate {
+  cacheDate: string;
+}
+
+const realtimeQuoteCache = new Map<string, CachedRealtimeQuote>();
+
+// 上次成功获取的指数数据及其缓存日期（用于当日错误时显示）
 let lastSuccessfulIndexData: IndexData[] = [];
+let lastSuccessfulIndexCacheDate = '';
+
+/** 本地日历日 YYYY-MM-DD，与交易时段判断使用同一时间口径 */
+export function getLocalDateString(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+/** 只返回指定日期的缓存条目，不改变传入的缓存 */
+export function filterQuotesByDate(
+  cache: Map<string, CachedRealtimeQuote>,
+  today: string
+): Map<string, CachedRealtimeQuote> {
+  const quotes = new Map<string, CachedRealtimeQuote>();
+  cache.forEach((cached, code) => {
+    if (cached.cacheDate === today) {
+      quotes.set(code, cached);
+    }
+  });
+  return quotes;
+}
 
 export interface PriceResult {
   stockCode: string;
@@ -44,16 +74,64 @@ function stripCodePrefix(code: string): string {
   return code.replace(/^(sh|sz|bj)/, '');
 }
 
+function toRealtimeUpdate(result: PriceResult, timestamp: string): PriceUpdate {
+  const priceChange = result.prevClosePrice !== 0 ? result.price - result.prevClosePrice : 0;
+  const priceChangePercent = result.prevClosePrice !== 0
+    ? Math.round((priceChange / result.prevClosePrice) * 10000) / 100
+    : 0;
+  return {
+    stockCode: stripCodePrefix(result.stockCode),
+    price: result.price,
+    openPrice: result.openPrice,
+    highPrice: result.highPrice,
+    lowPrice: result.lowPrice,
+    prevClosePrice: result.prevClosePrice,
+    priceChange,
+    priceChangePercent,
+    timestamp,
+  };
+}
+
+/** 缓存回退整行取自同一次成功快照，沿用该快照的时间戳，不写回缓存 */
+function toCachedQuoteUpdate(cached: CachedRealtimeQuote): PriceUpdate {
+  return {
+    stockCode: cached.stockCode,
+    price: cached.price,
+    openPrice: cached.openPrice,
+    highPrice: cached.highPrice,
+    lowPrice: cached.lowPrice,
+    prevClosePrice: cached.prevClosePrice,
+    priceChange: cached.priceChange,
+    priceChangePercent: cached.priceChangePercent,
+    timestamp: cached.timestamp,
+  };
+}
+
+/** 仅成功且现价有效的实时快照可写入缓存；回退价永不经过此函数 */
+export function recordSuccessfulRealtimeQuotes(
+  stockResults: PriceResult[],
+  cache: Map<string, CachedRealtimeQuote>,
+  date: string,
+  timestamp: string = new Date().toISOString()
+): void {
+  for (const result of stockResults) {
+    if (!result.success || result.price <= 0) continue;
+    const update = toRealtimeUpdate(result, timestamp);
+    cache.set(update.stockCode, { ...update, cacheDate: date });
+  }
+}
+
 /**
- * 逐只合并实时行情与日 K 回退，只产出有有效现价的项。
- * 实时成功且现价 > 0 时用实时值；否则用满足新鲜度条件的该股最新日 K 补齐整行。
+ * 逐只合并实时行情、当日成功实时价缓存与日 K 回退，只产出有有效现价的项。
+ * 实时成功且现价 > 0 时用实时值；否则先查当日缓存，再用满足新鲜度条件的该股最新日 K 补齐整行。
  */
 export function mergeQuoteUpdates(
   stockResults: PriceResult[],
   stocks: WatchlistStock[],
   fallbackQuotes: Map<string, KlineFallbackQuote>,
   previousTradingDay: string,
-  timestamp: string
+  timestamp: string,
+  todayQuotes: Map<string, CachedRealtimeQuote> = new Map()
 ): PriceUpdate[] {
   const updates: PriceUpdate[] = [];
   const stockByCode = new Map(stocks.map(stock => [stock.stockCode, stock]));
@@ -63,21 +141,13 @@ export function mergeQuoteUpdates(
     if (!stockByCode.has(stockCode)) continue;
 
     if (result.success && result.price > 0) {
-      const priceChange = result.prevClosePrice !== 0 ? result.price - result.prevClosePrice : 0;
-      const priceChangePercent = result.prevClosePrice !== 0
-        ? Math.round(((result.price - result.prevClosePrice) / result.prevClosePrice) * 10000) / 100
-        : 0;
-      updates.push({
-        stockCode,
-        price: result.price,
-        openPrice: result.openPrice,
-        highPrice: result.highPrice,
-        lowPrice: result.lowPrice,
-        prevClosePrice: result.prevClosePrice,
-        priceChange,
-        priceChangePercent,
-        timestamp,
-      });
+      updates.push(toRealtimeUpdate(result, timestamp));
+      continue;
+    }
+
+    const cached = todayQuotes.get(stockCode);
+    if (cached) {
+      updates.push(toCachedQuoteUpdate(cached));
       continue;
     }
 
@@ -213,6 +283,7 @@ export async function fetchStockName(stockCode: string): Promise<StockInfo> {
 
 export async function refreshWatchlistQuotes(stocks: WatchlistStock[], config: AppConfig): Promise<PriceUpdate[]> {
   const now = new Date().toISOString();
+  const today = getLocalDateString(new Date());
 
   // 取价范围为全部自选股 + 三项指数；monitor_enabled 只影响告警，不裁剪取价
   const allCodes = [...stocks.map(s => s.stockCode), ...INDEX_CODES];
@@ -222,26 +293,33 @@ export async function refreshWatchlistQuotes(stocks: WatchlistStock[], config: A
   const stockResults = results.filter(r => !INDEX_CODES.includes(r.stockCode));
   const indexResults = results.filter(r => INDEX_CODES.includes(r.stockCode));
 
+  // 跨天清理后只保留当日成功快照，供本轮失败时回退
+  realtimeQuoteCache.forEach((cached, code) => {
+    if (cached.cacheDate !== today) realtimeQuoteCache.delete(code);
+  });
+  recordSuccessfulRealtimeQuotes(stockResults, realtimeQuoteCache, today, now);
+  const todayQuotes = filterQuotesByDate(realtimeQuoteCache, today);
+
   const fallbackQuotes = stocks.length > 0
     ? getLatestKlineQuotes(stocks.map(s => s.stockCode))
     : new Map();
   const needsFallback = stockResults.some(r => !r.success || r.price <= 0);
   const previousTradingDay = needsFallback ? await getPreviousTradingDay() : '';
 
-  const priceUpdates = mergeQuoteUpdates(stockResults, stocks, fallbackQuotes, previousTradingDay, now);
+  const priceUpdates = mergeQuoteUpdates(stockResults, stocks, fallbackQuotes, previousTradingDay, now, todayQuotes);
 
   // 回退价与实时价走同一份合并结果进入告警与下发（未监控股由 checkAndTriggerAlert 内部拦截）
   publishQuoteUpdates(stocks, priceUpdates);
 
   // 解析并发送指数数据更新
-  const indexData = parseIndexData(indexResults, now);
+  const indexData = parseIndexData(indexResults, now, today);
 
   // 检查指数数据是否全部获取失败
   const allIndexFailed = indexResults.length > 0 && indexResults.every(r => !r.success);
   if (allIndexFailed) {
-    sendIndexUpdate([], 'error', '数据更新失败');
+    sendIndexUpdate([], 'error', '数据更新失败', today);
   } else {
-    sendIndexUpdate(indexData, 'normal');
+    sendIndexUpdate(indexData, 'normal', undefined, today);
   }
 
   lastRefreshTime = now;
@@ -304,12 +382,13 @@ export async function fetchStockPrices(stockCodes: string[], config: AppConfig):
 }
 
 /**
- * 解析指数数据
+ * 解析指数数据，成功时同步更新当日指数缓存
  * @param indexResults 指数价格结果数组
  * @param timestamp ISO格式时间戳
+ * @param today 本轮刷新的本地日期 YYYY-MM-DD
  * @returns 解析后的指数数据数组
  */
-function parseIndexData(indexResults: PriceResult[], timestamp: string): IndexData[] {
+export function parseIndexData(indexResults: PriceResult[], timestamp: string, today: string): IndexData[] {
   const indexData: IndexData[] = [];
 
   for (const result of indexResults) {
@@ -350,9 +429,10 @@ function parseIndexData(indexResults: PriceResult[], timestamp: string): IndexDa
     });
   }
 
-  // 如果成功获取到数据，更新缓存
+  // 如果成功获取到数据，更新当日指数缓存
   if (indexData.length > 0) {
     lastSuccessfulIndexData = indexData;
+    lastSuccessfulIndexCacheDate = today;
   }
 
   return indexData;
@@ -363,12 +443,20 @@ function parseIndexData(indexResults: PriceResult[], timestamp: string): IndexDa
  * @param indices 指数数据数组
  * @param status 数据状态
  * @param errorMessage 错误信息（可选）
+ * @param today 本轮刷新的本地日期 YYYY-MM-DD，仅复用当日成功缓存
  */
-function sendIndexUpdate(indices: IndexData[], status: 'normal' | 'error', errorMessage?: string): void {
+export function sendIndexUpdate(
+  indices: IndexData[],
+  status: 'normal' | 'error',
+  errorMessage: string | undefined,
+  today: string
+): void {
   const mainWindow = getMainWindow();
   if (mainWindow && !mainWindow.isDestroyed()) {
-    // 如果获取失败，发送上次成功的数据
-    const dataToSend = indices.length > 0 ? indices : lastSuccessfulIndexData;
+    // 获取失败时只复用当日上次成功的数据，跨天发送空数组
+    const dataToSend = indices.length > 0
+      ? indices
+      : lastSuccessfulIndexCacheDate === today ? lastSuccessfulIndexData : [];
     mainWindow.webContents.send('index:update', {
       indices: dataToSend,
       status,

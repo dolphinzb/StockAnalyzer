@@ -149,8 +149,9 @@
       <!-- 折线图 Tooltip -->
       <div
         v-if="lineTooltip.visible"
+        ref="lineTooltipEl"
         class="chart-tooltip line-tooltip"
-        :style="{ left: lineTooltip.x + 12 + 'px', top: lineTooltip.y - 10 + 'px' }"
+        :style="lineTooltipStyle"
       >
         <div class="tooltip-content" v-html="lineTooltip.labelHtml"></div>
       </div>
@@ -170,6 +171,7 @@ import { useFundManagementStore } from '../stores/fundManagement';
 import { formatPrice } from '../utils/formatPrice';
 import { buildHoldingsRows } from '../utils/holdings';
 import { token } from '../utils/designTokens';
+import { clampTooltipLeft } from '../utils/tooltipPosition';
 
 const store = useFundManagementStore();
 
@@ -218,6 +220,23 @@ const lineTooltip = ref({
   y: 0,
   labelHtml: '',
 });
+const lineTooltipEl = ref<HTMLDivElement | null>(null);
+const lineTooltipWidth = ref(0);
+
+// 靠近视口右侧时回拉 tooltip，避免内容被右边界裁掉
+const lineTooltipStyle = computed(() => ({
+  left: `${clampTooltipLeft(lineTooltip.value.x, lineTooltipWidth.value, window.innerWidth)}px`,
+  top: `${lineTooltip.value.y - 10}px`,
+}));
+
+watch(
+  () => [lineTooltip.value.visible, lineTooltip.value.labelHtml] as const,
+  async () => {
+    if (!lineTooltip.value.visible) return;
+    await nextTick();
+    lineTooltipWidth.value = lineTooltipEl.value?.offsetWidth ?? 0;
+  }
+);
 
 // Composable实例（饼图和折线图各一个）
 let pieChartInstance: ReturnType<typeof useProfitChart> | null = null;

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KlineFallbackQuote, WatchlistStock } from '../../electron/database';
-import type { PriceResult } from '../../electron/services/priceFetcher';
+import type { CachedRealtimeQuote, PriceResult } from '../../electron/services/priceFetcher';
 
 const mocks = vi.hoisted(() => ({
   getLatestKlineQuotes: vi.fn(),
@@ -37,13 +37,20 @@ vi.mock('../../electron/services/klineDownloadService', () => ({
 }));
 
 import {
+  filterQuotesByDate,
+  getLocalDateString,
   getPreviousTradingDay,
   mergeQuoteUpdates,
+  parseIndexData,
   publishQuoteUpdates,
+  recordSuccessfulRealtimeQuotes,
+  sendIndexUpdate,
 } from '../../electron/services/priceFetcher';
 
 const PREVIOUS_DAY = '2026-11-26';
 const TIMESTAMP = '2026-11-27T08:00:00.000Z';
+const TODAY = '2026-11-27';
+const CACHED_TIMESTAMP = '2026-11-27T02:00:00.000Z';
 
 function stock(code: string, monitorEnabled = false): WatchlistStock {
   return {
@@ -93,6 +100,34 @@ function successfulResult(code: string): PriceResult {
     highPrice: 13,
     lowPrice: 10,
     prevClosePrice: 11,
+    success: true,
+  };
+}
+
+function cachedQuote(overrides: Partial<CachedRealtimeQuote> = {}): CachedRealtimeQuote {
+  return {
+    stockCode: '600519',
+    price: 12.5,
+    openPrice: 12,
+    highPrice: 13,
+    lowPrice: 11,
+    prevClosePrice: 12,
+    priceChange: 0.5,
+    priceChangePercent: 4.17,
+    timestamp: CACHED_TIMESTAMP,
+    cacheDate: TODAY,
+    ...overrides,
+  };
+}
+
+function successfulIndexResult(code: string, price: number): PriceResult {
+  return {
+    stockCode: code,
+    price,
+    openPrice: price - 1,
+    highPrice: price + 1,
+    lowPrice: price - 2,
+    prevClosePrice: price - 1,
     success: true,
   };
 }
@@ -215,5 +250,134 @@ describe('publishQuoteUpdates', () => {
     publishQuoteUpdates([stock('600519')], []);
 
     expect(mocks.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('当日实时价缓存', () => {
+  it('getLocalDateString 使用本地日历日', () => {
+    expect(getLocalDateString(new Date(2026, 10, 27, 10, 30))).toBe(TODAY);
+  });
+
+  it('filterQuotesByDate 跨天失效且不修改原缓存', () => {
+    const stale = cachedQuote({ cacheDate: '2026-11-26' });
+    const cache = new Map<string, CachedRealtimeQuote>([['600519', stale]]);
+
+    expect(filterQuotesByDate(cache, TODAY).size).toBe(0);
+    expect(cache.get('600519')).toBe(stale);
+  });
+
+  it('仅成功且现价有效的实时快照写入缓存', () => {
+    const cache = new Map<string, CachedRealtimeQuote>();
+    const zeroPrice = { ...successfulResult('000001'), price: 0 };
+
+    recordSuccessfulRealtimeQuotes(
+      [successfulResult('600519'), failedResult('600519'), zeroPrice],
+      cache,
+      TODAY,
+      TIMESTAMP
+    );
+
+    expect(cache.size).toBe(1);
+    expect(cache.get('600519')).toMatchObject({
+      stockCode: '600519',
+      price: 12,
+      openPrice: 11,
+      highPrice: 13,
+      lowPrice: 10,
+      prevClosePrice: 11,
+      priceChange: 1,
+      priceChangePercent: 9.09,
+      timestamp: TIMESTAMP,
+      cacheDate: TODAY,
+    });
+  });
+});
+
+describe('mergeQuoteUpdates 当日缓存回退', () => {
+  it('失败时优先复用当日缓存整行并沿用快照时间戳', () => {
+    const cached = cachedQuote();
+    const updates = mergeQuoteUpdates(
+      [failedResult('600519')],
+      [stock('600519')],
+      new Map([['600519', quote()]]),
+      PREVIOUS_DAY,
+      TIMESTAMP,
+      new Map([['600519', cached]])
+    );
+
+    expect(updates).toEqual([{
+      stockCode: '600519',
+      price: 12.5,
+      openPrice: 12,
+      highPrice: 13,
+      lowPrice: 11,
+      prevClosePrice: 12,
+      priceChange: 0.5,
+      priceChangePercent: 4.17,
+      timestamp: CACHED_TIMESTAMP,
+    }]);
+  });
+
+  it('跨天缓存不参与回退时使用日 K', () => {
+    const cache = new Map<string, CachedRealtimeQuote>([
+      ['600519', cachedQuote({ cacheDate: '2026-11-26' })],
+    ]);
+    const updates = mergeQuoteUpdates(
+      [failedResult('600519')],
+      [stock('600519')],
+      new Map([['600519', quote()]]),
+      PREVIOUS_DAY,
+      TIMESTAMP,
+      filterQuotesByDate(cache, TODAY)
+    );
+
+    expect(updates).toMatchObject([{ price: 10.5, timestamp: TIMESTAMP }]);
+  });
+
+  it('日 K 回退价和缓存回退价都不写回缓存', () => {
+    const cache = new Map<string, CachedRealtimeQuote>([['600519', cachedQuote()]]);
+
+    mergeQuoteUpdates(
+      [failedResult('000001'), failedResult('600519')],
+      [stock('000001'), stock('600519')],
+      new Map([['000001', quote({ close: 10 })], ['600519', quote()]]),
+      PREVIOUS_DAY,
+      TIMESTAMP,
+      cache
+    );
+
+    expect(cache.has('000001')).toBe(false);
+    expect(cache.get('600519')).toMatchObject({ price: 12.5, timestamp: CACHED_TIMESTAMP });
+  });
+});
+
+describe('指数当日缓存', () => {
+  it('指数失败时仅复用当日成功数据', () => {
+    parseIndexData([successfulIndexResult('sh000001', 3200)], TIMESTAMP, TODAY);
+
+    sendIndexUpdate([], 'error', '数据更新失败', TODAY);
+
+    expect(mocks.send).toHaveBeenCalledWith('index:update', expect.objectContaining({
+      status: 'error',
+      indices: [expect.objectContaining({ code: 'sh000001', price: 3200 })],
+    }));
+  });
+
+  it('跨天失败不复用旧数据，成功刷新后按新日期复用', () => {
+    parseIndexData([successfulIndexResult('sh000001', 3200)], TIMESTAMP, '2026-11-26');
+
+    sendIndexUpdate([], 'error', '数据更新失败', TODAY);
+    expect(mocks.send).toHaveBeenCalledWith('index:update', expect.objectContaining({
+      indices: [],
+      status: 'error',
+    }));
+
+    mocks.send.mockClear();
+    parseIndexData([successfulIndexResult('sh000001', 3300)], TIMESTAMP, TODAY);
+    sendIndexUpdate([], 'error', '数据更新失败', TODAY);
+    expect(mocks.send).toHaveBeenCalledWith('index:update', expect.objectContaining({
+      indices: [expect.objectContaining({ price: 3300 })],
+      status: 'error',
+    }));
   });
 });

@@ -116,6 +116,35 @@ TBD - created by archiving change add-configurable-quote-provider. Update Purpos
 - **WHEN** 某适配器响应中不包含名称字段或名称解析为空字符串
 - **THEN** 该快照 `success` 为 `false`、`name` 为空字符串，系统不抛异常，同批其余快照不受影响
 
+### Requirement: 当日实时价缓存
+
+系统 SHALL 在内存中按股票代码缓存当日最后一次成功获取的实时价整行（现价、今开、最高、最低、昨收、涨跌额、涨跌幅、快照时间戳）及缓存日期。复用缓存时 SHALL 下发该快照原有的时间戳，MUST NOT 改写为本轮刷新时间；实时价与日 K 回退仍使用本轮刷新时间戳。缓存 SHALL 仅在实时快照 `success` 且现价大于 `0` 时更新；日 K 回退价与缓存回退价 MUST NOT 写入缓存。缓存日期 SHALL 取刷新时刻的本地 `YYYY-MM-DD`，非当日条目 MUST NOT 被复用并 SHALL 在刷新时被清理。
+
+#### Scenario: 成功实时价更新缓存
+
+- **WHEN** 某股票本轮实时快照成功且现价大于 `0`
+- **THEN** 该股票缓存更新为本轮整行实时价，缓存日期为当日
+
+#### Scenario: 回退价不污染缓存
+
+- **WHEN** 某股票本轮实时失败并使用日 K 回退价 `10.00`，而当日此前成功缓存价为 `12.50`
+- **THEN** 缓存仍为 `12.50`，后续失败继续复用 `12.50`
+
+#### Scenario: 缓存回退沿用原快照时间戳
+
+- **WHEN** 某股票当日 10:00 成功取得实时价并写入缓存（快照时间戳 `10:00:00`），10:05 行情请求失败
+- **THEN** 下发的缓存回退行时间戳为 `10:00:00`，未被改写为 10:05 的本轮刷新时间
+
+#### Scenario: 跨天缓存失效
+
+- **WHEN** 应用跨日持续运行，缓存条目的日期为昨天
+- **THEN** 该条目在下一轮刷新时被清理，且不会被当日回退使用
+
+#### Scenario: 盘中重启后无缓存
+
+- **WHEN** 应用在盘中重启，当日尚无成功实时价且行情请求失败
+- **THEN** 无当日缓存可用，按既有日 K 回退规则处理
+
 ### Requirement: 失败不降级
 
 行情请求失败（网络错误、非 2xx 响应、整体解析结果为空）时，系统 SHALL 把本批全部代码标记为失败并把错误写入日志，MUST NOT 自动改用其他 provider 重试。
@@ -127,8 +156,13 @@ TBD - created by archiving change add-configurable-quote-provider. Update Purpos
 
 #### Scenario: 指数全部失败时走降级展示
 
-- **WHEN** 一轮刷新中三个指数代码全部解析失败
-- **THEN** 主进程发送 `index:update` 且 `status` 为 `error`，状态栏保留上次成功数据并显示「数据更新失败」
+- **WHEN** 一轮刷新中三个指数代码全部解析失败，且当日此前成功获取过指数数据
+- **THEN** 主进程发送 `index:update` 且 `status` 为 `error`，状态栏保留当日上次成功数据并显示「数据更新失败」
+
+#### Scenario: 指数跨天全部失败
+
+- **WHEN** 一轮刷新中三个指数代码全部解析失败，且上次成功数据来自昨天
+- **THEN** 主进程发送 `index:update` 且 `status` 为 `error`、`indices` 为空，状态栏显示 `--` 与「数据更新失败」
 
 #### Scenario: 单只标的无效不拖垮整批
 
@@ -222,12 +256,12 @@ TBD - created by archiving change add-configurable-quote-provider. Update Purpos
 
 ### Requirement: 行情请求超时
 
-单次行情 HTTP 请求 SHALL 设置超时上限（默认 5 秒）。超时 SHALL 按整批失败处理，并立即进入日 K 回退流程，MUST NOT 无限期挂起启动刷新或阻塞后续轮询。
+单次行情 HTTP 请求 SHALL 设置超时上限（默认 5 秒）。超时 SHALL 按整批失败处理，并立即进入回退流程（当日实时价缓存优先，其次日 K），MUST NOT 无限期挂起启动刷新或阻塞后续轮询。
 
 #### Scenario: 上游无响应
 
 - **WHEN** 行情请求在 5 秒内未返回
-- **THEN** 本轮全部代码标记为失败，日志记录超时原因，随后按日 K 回退规则产出可展示价格
+- **THEN** 本轮全部代码标记为失败，日志记录超时原因，随后按当日实时价缓存与日 K 的回退优先级产出可展示价格
 
 #### Scenario: 超时不中断调度
 

@@ -326,6 +326,8 @@ const marketDataAPI: MarketDataAPI = {
   refreshUniverse: () => ipcRenderer.invoke('market:sync:refresh-universe'),
   runIncremental: () => ipcRenderer.invoke('market:sync:incremental'),
   retryFailed: () => ipcRenderer.invoke('market:sync:retry-failed'),
+  getSuspensionStatus: () => ipcRenderer.invoke('market:suspension:status'),
+  refreshSuspensions: () => ipcRenderer.invoke('market:suspension:refresh'),
   listSecurities: (query = {}) => ipcRenderer.invoke('market:securities:list', query),
   queryKline: (query: MarketKlineQuery) => ipcRenderer.invoke('market:kline:query', query),
 };

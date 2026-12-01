@@ -1126,12 +1126,33 @@ function emptyMarketSyncStatus(error: string): import('../shared/types').MarketS
     earliestMissingDate: null,
     latestTradeDate: null,
     incrementalTaskCount: 0,
+    suspendedCount: 0,
+    newlySuspendedCount: 0,
+    resumedCount: 0,
+    suspensionCoveredTaskCount: 0,
+    suspensionCoveredEarliestDate: null,
+    suspensionDataState: 'unavailable',
+    suspensionDataUpdatedAt: null,
     currentTaskKey: null,
     currentStockCode: null,
     currentStockName: null,
     lastError: error,
     updatedAt: new Date().toISOString(),
     failedTasks: [],
+  };
+}
+
+/** 停复牌状态不可用时的兜底 */
+function emptyMarketSuspensionStatus(): import('../shared/types').MarketSuspensionStatus {
+  return {
+    latestTradeDate: null,
+    suspendedCount: 0,
+    newlySuspendedCount: 0,
+    resumedCount: 0,
+    suspended: [],
+    resumed: [],
+    dataState: 'unavailable',
+    updatedAt: null,
   };
 }
 
@@ -1186,6 +1207,28 @@ handleValidated('market:sync:retry-failed', SCHEMAS.marketSyncRetryFailed, async
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.error('IPC market:sync:retry-failed error:', message);
+    return { success: false, error: message };
+  }
+});
+
+handleValidated('market:suspension:status', SCHEMAS.marketSuspensionStatus, () => {
+  log.debug('IPC: market:suspension:status');
+  try {
+    return getMarketSyncService().getSuspensionStatus();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log.error('IPC market:suspension:status error:', message);
+    return emptyMarketSuspensionStatus();
+  }
+});
+
+handleValidated('market:suspension:refresh', SCHEMAS.marketSuspensionRefresh, async () => {
+  log.info('IPC: market:suspension:refresh');
+  try {
+    return await getMarketSyncService().refreshSuspensions();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log.error('IPC market:suspension:refresh error:', message);
     return { success: false, error: message };
   }
 });

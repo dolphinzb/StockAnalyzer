@@ -11,10 +11,12 @@ import type {
   MarketKlineQuery,
   SecuritiesDirectoryPage,
   SecuritiesDirectoryQuery,
+  SuspensionDataState,
 } from '../../shared/types';
 import type { SqlValue } from '../sqliteEngine';
 import {
   executeMarket,
+  getMarketMeta,
   queryMarketRows,
   queryMarketValue,
   setMarketMeta,
@@ -36,6 +38,10 @@ import {
   MARKET_LEVEL_KINDS,
   type MarketDataKind,
 } from './marketSyncPolicy';
+import {
+  classifyIncrementalTasks,
+  type ClassifiedIncrementalTask,
+} from './marketSuspensionPolicy';
 
 /** 交易所 */
 export type MarketExchange = 'SH' | 'SZ' | 'BJ';
@@ -97,6 +103,41 @@ export interface MarketTaskCounts {
   failed: number;
   disabled: number;
 }
+
+/** 停牌事件读取行 */
+export interface SuspensionEventRow {
+  stockCode: string;
+  suspendDate: string;
+  expectedResumeDate: string | null;
+  actualResumeDate: string | null;
+  reason: string | null;
+  source: string;
+  sourceUpdatedAt: number | null;
+  fetchedAt: number;
+  updatedAt: number;
+}
+
+/** 停牌事件写入项 */
+export interface SuspensionEventInput {
+  code: string;
+  suspendDate: string;
+  expectedResumeDate: string | null;
+  actualResumeDate: string | null;
+  reason: string | null;
+  sourceUpdatedAt: number | null;
+}
+
+/** 停复牌刷新元数据 */
+export interface MarketSuspensionMeta {
+  syncedThrough: string | null;
+  syncedAt: number | null;
+  lastError: string | null;
+}
+
+/** 停复牌 meta 键 */
+export const SUSPENSION_META_SYNCED_THROUGH = 'suspension_synced_through';
+export const SUSPENSION_META_SYNCED_AT = 'suspension_synced_at';
+export const SUSPENSION_META_LAST_ERROR = 'suspension_last_error';
 
 /** 派生周期表名白名单 */
 const DERIVED_TABLES: Record<MarketPeriod, string> = {
@@ -369,6 +410,255 @@ export function replaceTradingCalendar(
 export function listTradingCalendar(db: MarketDatabase): string[] {
   return queryMarketRows('SELECT trade_date FROM trading_calendar ORDER BY trade_date', [], db).map(
     row => String(row[0])
+  );
+}
+
+/** 严格校验 YYYY-MM-DD 日期字符串 */
+function isIsoDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+/**
+ * 批量 UPSERT 停牌事件。
+ *
+ * - 以 (stock_code, suspend_date) 幂等
+ * - 已关闭事件不会被后续缺少 actual_resume_date 的记录重新打开
+ * - 多个来源给出不同复牌日时保留更早的已确认日期
+ * - 非法日期/代码直接抛错，避免脏数据污染覆盖判定
+ */
+export function upsertSuspensionEvents(
+  db: MarketDatabase,
+  events: readonly SuspensionEventInput[],
+  source: string,
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  if (events.length === 0) {
+    return 0;
+  }
+
+  let modified = 0;
+  transactionMarket(() => {
+    const seen = new Set<string>();
+    for (const event of events) {
+      const code = event.code.trim();
+      if (!/^\d{6}$/.test(code)) {
+        throw new Error(`停牌事件股票代码非法: ${event.code}`);
+      }
+      if (!isIsoDate(event.suspendDate)) {
+        throw new Error(`停牌事件起始日非法: ${event.suspendDate}`);
+      }
+      if (event.expectedResumeDate !== null && !isIsoDate(event.expectedResumeDate)) {
+        throw new Error(`停牌事件预计复牌日非法: ${event.expectedResumeDate}`);
+      }
+      if (event.actualResumeDate !== null) {
+        if (!isIsoDate(event.actualResumeDate)) {
+          throw new Error(`停牌事件复牌日非法: ${event.actualResumeDate}`);
+        }
+        if (event.actualResumeDate < event.suspendDate) {
+          throw new Error(`停牌事件复牌日早于起始日: ${code} ${event.suspendDate}`);
+        }
+      }
+
+      const key = `${code}:${event.suspendDate}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+
+      modified += executeMarket(
+        `INSERT INTO suspension_events
+           (stock_code, suspend_date, expected_resume_date, actual_resume_date,
+            reason, source, source_updated_at, fetched_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(stock_code, suspend_date) DO UPDATE SET
+           expected_resume_date = COALESCE(
+             excluded.expected_resume_date,
+             suspension_events.expected_resume_date
+           ),
+           actual_resume_date = CASE
+             WHEN suspension_events.actual_resume_date IS NULL
+               THEN excluded.actual_resume_date
+             WHEN excluded.actual_resume_date IS NULL
+               THEN suspension_events.actual_resume_date
+             WHEN excluded.actual_resume_date < suspension_events.actual_resume_date
+               THEN excluded.actual_resume_date
+             ELSE suspension_events.actual_resume_date
+           END,
+           reason = COALESCE(excluded.reason, suspension_events.reason),
+           source = excluded.source,
+           source_updated_at = COALESCE(
+             excluded.source_updated_at,
+             suspension_events.source_updated_at
+           ),
+           fetched_at = excluded.fetched_at,
+           updated_at = excluded.updated_at`,
+        [
+          code,
+          event.suspendDate,
+          event.expectedResumeDate,
+          event.actualResumeDate,
+          event.reason,
+          source,
+          event.sourceUpdatedAt,
+          now,
+          now,
+        ],
+        db
+      );
+    }
+  }, db);
+  return modified;
+}
+
+/** 读取停牌事件（可按是否仍打开过滤） */
+export function listSuspensionEvents(
+  db: MarketDatabase,
+  options: { openOnly?: boolean } = {}
+): SuspensionEventRow[] {
+  const where = options.openOnly ? 'WHERE actual_resume_date IS NULL' : '';
+  const rows = queryMarketRows(
+    `SELECT stock_code, suspend_date, expected_resume_date, actual_resume_date,
+            reason, source, source_updated_at, fetched_at, updated_at
+     FROM suspension_events ${where}
+     ORDER BY stock_code, suspend_date`,
+    [],
+    db
+  );
+  return rows.map(row => ({
+    stockCode: String(row[0]),
+    suspendDate: String(row[1]),
+    expectedResumeDate: row[2] === null ? null : String(row[2]),
+    actualResumeDate: row[3] === null ? null : String(row[3]),
+    reason: row[4] === null ? null : String(row[4]),
+    source: String(row[5]),
+    sourceUpdatedAt: row[6] === null ? null : Number(row[6]),
+    fetchedAt: Number(row[7]),
+    updatedAt: Number(row[8]),
+  }));
+}
+
+/** 读取仍未关闭的停牌事件 */
+export function listOpenSuspensionEvents(db: MarketDatabase): SuspensionEventRow[] {
+  return listSuspensionEvents(db, { openOnly: true });
+}
+
+/**
+ * 关闭一条停牌事件；只在当前未关闭或新日期更早时更新，避免覆盖更早的确认。
+ */
+export function closeSuspensionEvent(
+  db: MarketDatabase,
+  stockCode: string,
+  suspendDate: string,
+  actualResumeDate: string,
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  if (!isIsoDate(suspendDate) || !isIsoDate(actualResumeDate)) {
+    throw new Error('停牌事件关闭日期非法');
+  }
+  if (actualResumeDate < suspendDate) {
+    throw new Error('停牌事件复牌日早于起始日');
+  }
+  return executeMarket(
+    `UPDATE suspension_events
+     SET actual_resume_date = ?, updated_at = ?
+     WHERE stock_code = ? AND suspend_date = ?
+       AND (actual_resume_date IS NULL OR actual_resume_date > ?)`,
+    [actualResumeDate, now, stockCode, suspendDate, actualResumeDate],
+    db
+  );
+}
+
+/**
+ * 日线成功写入后，把每段停牌之后的首根有效日线作为其复牌日。
+ *
+ * 不能只看整批 bar 的第一根：全量回填会从上市日开始，第一根 bar 通常早于停牌；
+ * 必须为每个未关闭事件找第一根不早于 suspend_date 的 bar。
+ */
+export function closeSuspensionEventsForBars(
+  db: MarketDatabase,
+  stockCode: string,
+  barDates: readonly string[],
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  const dates = Array.from(new Set(barDates.filter(isIsoDate))).sort();
+  if (dates.length === 0) {
+    return 0;
+  }
+
+  let modified = 0;
+  transactionMarket(() => {
+    const open = listOpenSuspensionEvents(db).filter(event => event.stockCode === stockCode);
+    for (const event of open) {
+      const resumeDate = dates.find(date => date >= event.suspendDate);
+      if (!resumeDate) {
+        continue;
+      }
+      modified += executeMarket(
+        `UPDATE suspension_events
+         SET actual_resume_date = ?, updated_at = ?
+         WHERE stock_code = ? AND suspend_date = ?
+           AND (actual_resume_date IS NULL OR actual_resume_date > ?)`,
+        [resumeDate, now, stockCode, event.suspendDate, resumeDate],
+        db
+      );
+    }
+  }, db);
+  return modified;
+}
+
+/** 读取停复牌刷新元数据 */
+export function getSuspensionMeta(db: MarketDatabase): MarketSuspensionMeta {
+  const syncedThrough = getMarketMeta(SUSPENSION_META_SYNCED_THROUGH, db);
+  const syncedAtRaw = getMarketMeta(SUSPENSION_META_SYNCED_AT, db);
+  const syncedAt = syncedAtRaw === null ? null : Number(syncedAtRaw);
+  return {
+    syncedThrough: syncedThrough === null || syncedThrough === '' ? null : syncedThrough,
+    syncedAt: syncedAt !== null && Number.isFinite(syncedAt) ? syncedAt : null,
+    lastError: getMarketMeta(SUSPENSION_META_LAST_ERROR, db),
+  };
+}
+
+/** 写入停复牌刷新元数据；null 表示删除该键 */
+export function setSuspensionMeta(
+  db: MarketDatabase,
+  entries: {
+    syncedThrough?: string | null;
+    syncedAt?: number | null;
+    lastError?: string | null;
+  }
+): void {
+  const meta: Record<string, string | number | null> = {};
+  if (entries.syncedThrough !== undefined) {
+    meta[SUSPENSION_META_SYNCED_THROUGH] = entries.syncedThrough;
+  }
+  if (entries.syncedAt !== undefined) {
+    meta[SUSPENSION_META_SYNCED_AT] = entries.syncedAt;
+  }
+  if (entries.lastError !== undefined) {
+    meta[SUSPENSION_META_LAST_ERROR] = entries.lastError;
+  }
+  setMarketMeta(meta, db);
+}
+
+/** sync_state 的轻量修订号，用于汇总缓存失效 */
+export function getSyncStateRevision(db: MarketDatabase): number {
+  return Number(
+    queryMarketValue<number>('SELECT COALESCE(MAX(updated_at), 0) FROM sync_state', [], db) ?? 0
+  );
+}
+
+/** suspension_events 的轻量修订号，用于汇总缓存失效 */
+export function getSuspensionEventsRevision(db: MarketDatabase): number {
+  return Number(
+    queryMarketValue<number>(
+      'SELECT COALESCE(MAX(updated_at), 0) FROM suspension_events',
+      [],
+      db
+    ) ?? 0
   );
 }
 
@@ -1072,38 +1362,119 @@ export interface MarketIncrementalSummary {
   activeTaskCount: number;
   /** 尚无 last_success_date 的任务数（>0 表示全量回填未完成） */
   missingLastSuccess: number;
-  /** last_success_date 早于最新交易日的任务数 */
+  /** 真实待补任务数（不含停牌覆盖任务） */
   behindCount: number;
-  /** 所有在市任务中最小的 last_success_date */
+  /** 真实待补任务中最小的 last_success_date */
   earliestLastSuccess: string | null;
+  /** 因缺失尾部被已确认停牌覆盖而排除的任务数 */
+  suspensionCoveredTaskCount: number;
+  /** 停牌覆盖任务中最早的缺失首日 */
+  suspensionCoveredEarliestDate: string | null;
+  /** 真实待补任务键 */
+  realGapTaskKeys: string[];
+  /** 停牌覆盖任务键 */
+  suspensionCoveredTaskKeys: string[];
+}
+
+export interface SummarizeIncrementalOptions {
+  /** 交易日历（调用方已有缓存时直接传入） */
+  calendar?: readonly string[];
+  /** 停牌事件（调用方已读取时直接传入） */
+  suspensionEvents?: readonly SuspensionEventRow[];
+  /** 停复牌数据状态；非 ok 时不排除任何任务 */
+  suspensionDataState?: SuspensionDataState;
 }
 
 /**
- * 汇总增量补跑所需信息（聚合查询，供 1 秒轮询状态使用）
+ * 汇总增量补跑所需信息（供 1 秒轮询状态使用）。
+ *
+ * 数量/缺失断点仍走 SQL；停牌覆盖分类只对日线任务做一次纯函数遍历，
+ * 调用方可用 revise + 缓存避免重复计算。
  * @param latestTradeDate 最新交易日（YYYY-MM-DD）
  */
 export function summarizeIncrementalTasks(
   db: MarketDatabase,
-  latestTradeDate: string
+  latestTradeDate: string,
+  options: SummarizeIncrementalOptions = {}
 ): MarketIncrementalSummary {
   const rows = queryMarketRows(
     `SELECT COUNT(*),
-            SUM(CASE WHEN s.last_success_date IS NULL THEN 1 ELSE 0 END),
-            SUM(CASE WHEN s.last_success_date IS NOT NULL AND s.last_success_date < ? THEN 1 ELSE 0 END),
-            MIN(s.last_success_date)
+            SUM(CASE WHEN s.last_success_date IS NULL THEN 1 ELSE 0 END)
      FROM sync_state s
      JOIN securities sec ON sec.code = s.stock_code
      WHERE sec.is_active = 1
        AND s.data_kind IN ('raw_daily', 'qfq_daily', 'hfq_daily')`,
-    [latestTradeDate],
+    [],
     db
   );
   const row = rows[0] ?? [];
+  const activeTaskCount = Number(row[0] ?? 0);
+  const missingLastSuccess = Number(row[1] ?? 0);
+
+  const calendar = options.calendar ?? listTradingCalendar(db);
+  const suspensionEvents = options.suspensionEvents ?? listSuspensionEvents(db);
+  const suspensionDataState = options.suspensionDataState ?? 'unavailable';
+  const activeCodes = new Set(listSecurities(db, { activeOnly: true }).map(item => item.code));
+  const tasks = listDailyTasks(db)
+    .filter(task => task.stockCode !== null && activeCodes.has(task.stockCode))
+    .map(task => ({
+      taskKey: buildTaskKey(task.stockCode, task.dataKind),
+      stockCode: task.stockCode,
+      dataKind: task.dataKind,
+      lastSuccessDate: task.lastSuccessDate,
+      status: task.status,
+    }));
+
+  const classified: ClassifiedIncrementalTask[] = classifyIncrementalTasks(
+    tasks,
+    calendar,
+    latestTradeDate,
+    suspensionEvents.map(event => ({
+      stockCode: event.stockCode,
+      suspendDate: event.suspendDate,
+      actualResumeDate: event.actualResumeDate,
+    })),
+    suspensionDataState
+  );
+
+  const realGapTaskKeys: string[] = [];
+  const suspensionCoveredTaskKeys: string[] = [];
+  let earliestLastSuccess: string | null = null;
+  let suspensionCoveredEarliestDate: string | null = null;
+
+  for (const item of classified) {
+    if (!item.firstMissingDate) {
+      continue;
+    }
+    if (item.suspensionCovered) {
+      suspensionCoveredTaskKeys.push(item.taskKey);
+      if (
+        suspensionCoveredEarliestDate === null ||
+        item.firstMissingDate < suspensionCoveredEarliestDate
+      ) {
+        suspensionCoveredEarliestDate = item.firstMissingDate;
+      }
+      continue;
+    }
+
+    realGapTaskKeys.push(item.taskKey);
+    if (
+      item.lastSuccessDate !== null &&
+      (earliestLastSuccess === null || item.lastSuccessDate < earliestLastSuccess)
+    ) {
+      earliestLastSuccess = item.lastSuccessDate;
+    }
+  }
+
   return {
-    activeTaskCount: Number(row[0] ?? 0),
-    missingLastSuccess: Number(row[1] ?? 0),
-    behindCount: Number(row[2] ?? 0),
-    earliestLastSuccess: row[3] === null || row[3] === undefined ? null : String(row[3]),
+    activeTaskCount,
+    missingLastSuccess,
+    behindCount: realGapTaskKeys.length,
+    earliestLastSuccess,
+    suspensionCoveredTaskCount: suspensionCoveredTaskKeys.length,
+    suspensionCoveredEarliestDate,
+    realGapTaskKeys,
+    suspensionCoveredTaskKeys,
   };
 }
 

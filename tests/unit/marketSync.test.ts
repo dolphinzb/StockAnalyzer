@@ -1300,6 +1300,114 @@ describe('手动增量补跑', () => {
     expect(getTask(db, buildTaskKey('000001', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
   });
 
+  it('增量模式 pending 任务可通过 incremental() 恢复并批量预取', async () => {
+    seedIncrementalDb({ '600519': '2026-11-23', '000001': '2026-11-23' });
+    setTasksPending(
+      db,
+      [buildTaskKey('600519', 'raw_daily'), buildTaskKey('000001', 'raw_daily')],
+      1
+    );
+    setMarketMeta({ sync_mode: 'incremental' }, db);
+    const fake = makeBatchSdk();
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
+
+    expect((await service.incremental()).success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    expect(fake.batchRequests).toHaveLength(1);
+    expect(fake.requests).toHaveLength(0);
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+    expect(getTask(db, buildTaskKey('000001', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+  });
+
+  it('全量模式存在 pending 时仍拒绝增量', async () => {
+    seedIncrementalDb({ '600519': '2026-11-23', '000001': '2026-11-23' });
+    setTasksPending(
+      db,
+      [buildTaskKey('600519', 'raw_daily'), buildTaskKey('000001', 'raw_daily')],
+      1
+    );
+    setMarketMeta({ sync_mode: 'full' }, db);
+    const fake = makeBatchSdk();
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
+
+    const result = await service.incremental();
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('全量回填');
+    expect(fake.batchRequests).toHaveLength(0);
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it('增量模式下缺少 last_success_date 仍拒绝', async () => {
+    seedIncrementalDb({ '600519': '2026-11-23' });
+    setMarketMeta({ sync_mode: 'incremental' }, db);
+    const fake = makeBatchSdk();
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
+
+    const result = await service.incremental();
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('全量回填');
+    expect(fake.batchRequests).toHaveLength(0);
+  });
+
+  it('增量恢复清理已无真实缺口的 pending 任务', async () => {
+    seedIncrementalDb({ '600519': '2026-11-24', '000001': '2026-11-24' });
+    setTasksPending(
+      db,
+      [buildTaskKey('600519', 'raw_daily'), buildTaskKey('000001', 'raw_daily')],
+      1
+    );
+    setMarketMeta({ sync_mode: 'incremental' }, db);
+    const fake = makeBatchSdk();
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
+
+    expect((await service.incremental()).success).toBe(true);
+
+    expect(fake.batchRequests).toHaveLength(0);
+    expect(fake.requests).toHaveLength(0);
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.status).toBe('success');
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+    expect(getTask(db, buildTaskKey('000001', 'raw_daily'))?.status).toBe('success');
+    expect(getTask(db, buildTaskKey('000001', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+  });
+
+  it('增量恢复清理停牌覆盖的 pending 任务但不推进断点', async () => {
+    seedIncrementalDb({ '600519': '2026-11-09', '000001': '2026-11-24' });
+    const openEvent: SuspensionEventRow = {
+      stockCode: '600519',
+      suspendDate: '2026-11-10',
+      expectedResumeDate: null,
+      actualResumeDate: null,
+      reason: '测试停牌',
+      source: 'test',
+      sourceUpdatedAt: null,
+      fetchedAt: 1,
+      updatedAt: 1,
+    };
+    setTasksPending(
+      db,
+      [buildTaskKey('600519', 'raw_daily'), buildTaskKey('000001', 'raw_daily')],
+      1
+    );
+    setMarketMeta({ sync_mode: 'incremental' }, db);
+    const fake = makeBatchSdk();
+    service = createMarketSyncService({
+      db,
+      sdk: fake.sdk,
+      fetchText,
+      now,
+      sleep,
+      suspension: suspensionOf([openEvent], 'ok'),
+    });
+
+    expect((await service.incremental()).success).toBe(true);
+
+    expect(fake.batchRequests).toHaveLength(0);
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.status).toBe('success');
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-09');
+    expect(getTask(db, buildTaskKey('000001', 'raw_daily'))?.status).toBe('success');
+  });
+
   it('批次失败后回退单股请求', async () => {
     seedIncrementalDb({ '600519': '2026-11-17', '000001': '2026-11-17' });
     const fake = makeBatchSdk({ failBatch: true });

@@ -25,6 +25,7 @@ import { computed, ref } from 'vue';
 import type { MarketDataKind, MarketSyncState, SuspensionDataState } from '../../shared/types';
 import Modal from '../components/Modal.vue';
 import { useMarketDataSync } from '../composables/useMarketDataSync';
+import { resolveMarketSyncActions } from '../utils/marketSyncActions';
 
 defineOptions({
   name: 'MarketDataView',
@@ -96,36 +97,17 @@ const state = computed<MarketSyncState>(() => status.value?.state ?? 'idle');
 const isRunning = computed(() => state.value === 'running');
 const busy = computed(() => isRunning.value || actionPending.value !== null);
 
-/** 是否存在未完成的全量任务（待处理/运行中） */
-const hasUnfinishedTasks = computed(
-  () => (status.value?.pending ?? 0) > 0 || (status.value?.running ?? 0) > 0
-);
-
-/** 增量更新是否可用：全量完成、无未完成任务、存在待补日期 */
-const canRunIncremental = computed(() => {
-  const current = status.value;
-  if (!current || busy.value) {
-    return false;
-  }
-  return (
-    current.latestTradeDate !== null &&
-    current.incrementalTaskCount > 0 &&
-    !hasUnfinishedTasks.value
-  );
-});
-
-/** 是否已是最新（无待补任务且全量已完成） */
-const isUpToDate = computed(() => {
-  const current = status.value;
-  if (!current || current.latestTradeDate === null || hasUnfinishedTasks.value) {
-    return false;
-  }
-  return current.incrementalTaskCount === 0;
-});
+const syncActions = computed(() => resolveMarketSyncActions(status.value, busy.value));
+const isInterruptedIncremental = computed(() => syncActions.value.isInterruptedIncremental);
+const canRunIncremental = computed(() => syncActions.value.canRunIncremental);
+const canStartFullBackfill = computed(() => syncActions.value.canStartFullBackfill);
+const canRefreshUniverse = computed(() => !busy.value);
+const incrementalButtonLabel = computed(() => syncActions.value.incrementalButtonLabel);
+const fullBackfillButtonLabel = computed(() => syncActions.value.fullBackfillButtonLabel);
+const actionHint = computed(() => syncActions.value.hint);
+const actionHintKind = computed(() => syncActions.value.hintKind);
 
 const canRetry = computed(() => !busy.value && (status.value?.failed ?? 0) > 0);
-
-const canStart = computed(() => !busy.value);
 
 const failedTasks = computed(() => status.value?.failedTasks ?? []);
 
@@ -264,10 +246,14 @@ const hasSuspensionCovered = computed(
           并在本地推导前复权与后复权因子。任务按证券持久化，可随时中断并在下次继续。
         </p>
         <div class="action-buttons">
-          <button class="btn btn-primary" :disabled="!canStart" @click="startFullBackfill">
-            {{ status?.pending ? '继续全量回填' : '开始全量回填' }}
+          <button
+            class="btn btn-primary"
+            :disabled="!canStartFullBackfill"
+            @click="startFullBackfill"
+          >
+            {{ fullBackfillButtonLabel }}
           </button>
-          <button class="btn btn-secondary" :disabled="!canStart" @click="refreshUniverse">
+          <button class="btn btn-secondary" :disabled="!canRefreshUniverse" @click="refreshUniverse">
             刷新证券池
           </button>
           <button class="btn btn-secondary" :disabled="!canRetry" @click="retryFailed">
@@ -322,12 +308,15 @@ const hasSuspensionCovered = computed(
             :disabled="!canRunIncremental"
             @click="showIncrementalConfirm = true"
           >
-            增量更新
+            {{ incrementalButtonLabel }}
           </button>
         </div>
-        <p v-if="isUpToDate" class="hint hint-success">已是最新，无需增量更新。</p>
-        <p v-else-if="status && hasUnfinishedTasks" class="hint">
-          全量回填尚未完成，完成前不可执行增量更新。
+        <p
+          v-if="actionHint"
+          class="hint"
+          :class="{ 'hint-success': actionHintKind === 'success' }"
+        >
+          {{ actionHint }}
         </p>
         <p v-if="hasSuspensionCovered" class="hint">
           停牌覆盖任务不计入真实缺口；停牌股复牌后会重新纳入待补。
@@ -367,9 +356,10 @@ const hasSuspensionCovered = computed(
 
     <Modal
       v-model="showIncrementalConfirm"
-      title="增量更新前确认"
+      :title="isInterruptedIncremental ? '继续增量更新前确认' : '增量更新前确认'"
       :close-on-overlay-click="true"
     >
+      <p v-if="isInterruptedIncremental">上次增量未完成，确认后会从各证券断点继续执行。</p>
       <p>执行增量更新前，请先点击“刷新证券池”以纳入当天新上市证券。</p>
       <p class="muted">若尚未刷新，新上市证券可能没有日线任务，导致本次增量漏数据。</p>
       <template #footer>

@@ -40,6 +40,7 @@ import {
   listSecurities,
   listStocksWithIncompleteFactors,
   listTradingCalendar,
+  markPendingDailyTasksSuccessExcept,
   markTaskRetry,
   markTaskSuccess,
   marketLevelTasks,
@@ -1499,6 +1500,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         }
 
         const summary = getIncrementalSummary(latest);
+        const mode = readMode();
         if (summary.activeTaskCount === 0) {
           return { success: false, error: '尚未生成日线任务，请先执行全量回填' };
         }
@@ -1506,8 +1508,19 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         if (summary.activeTaskCount < countSecurities(db, true)) {
           return { success: false, error: '存在尚未生成日线任务的证券，请先执行全量回填' };
         }
-        if (summary.missingLastSuccess > 0 || countUnfinishedDailyTasks(db) > 0) {
+        if (summary.missingLastSuccess > 0) {
           return { success: false, error: '存在尚未完成的全量回填任务，请先完成全量回填' };
+        }
+        // pending 只在全量模式下代表全量未完成；增量模式下是可恢复的执行断点
+        if (countUnfinishedDailyTasks(db) > 0 && mode !== 'incremental') {
+          return { success: false, error: '存在尚未完成的全量回填任务，请先完成全量回填' };
+        }
+        if (mode === 'incremental') {
+          const cleaned = markPendingDailyTasksSuccessExcept(db, summary.realGapTaskKeys, nowSec());
+          if (cleaned > 0) {
+            log.info(`增量恢复清理无缺口 pending 任务: ${cleaned} 个`);
+            summaryCache = null;
+          }
         }
         if (summary.behindCount === 0) {
           return { success: true };

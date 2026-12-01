@@ -1356,6 +1356,44 @@ export function setTasksPending(
   return modified;
 }
 
+/**
+ * 清理不再属于真实缺口、但仍停留在 pending 的日线任务。
+ *
+ * 只把状态改为 success，保留 `last_success_date`，不删除任务行；
+ * 停牌覆盖任务因此不会推进断点，复牌后仍可重新分类为真实缺口。
+ * @param keepTaskKeys 仍需保持 pending 的真实缺口任务键
+ * @returns 清理的任务数
+ */
+export function markPendingDailyTasksSuccessExcept(
+  db: MarketDatabase,
+  keepTaskKeys: readonly string[],
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  const keep = new Set(keepTaskKeys);
+  const staleTaskKeys = listDailyTasks(db)
+    .filter(task => task.status === 'pending')
+    .map(task => buildTaskKey(task.stockCode, task.dataKind))
+    .filter(taskKey => !keep.has(taskKey));
+
+  if (staleTaskKeys.length === 0) {
+    return 0;
+  }
+
+  let modified = 0;
+  transactionMarket(() => {
+    for (const taskKey of staleTaskKeys) {
+      modified += executeMarket(
+        `UPDATE sync_state
+         SET status = 'success', retry_count = 0, next_retry_at = NULL, last_error = NULL, updated_at = ?
+         WHERE task_key = ? AND status = 'pending'`,
+        [now, taskKey],
+        db
+      );
+    }
+  }, db);
+  return modified;
+}
+
 /** 增量补跑汇总（只统计在市证券的日线任务） */
 export interface MarketIncrementalSummary {
   /** 在市证券的日线任务总数（应为 在市政券数 × 1） */

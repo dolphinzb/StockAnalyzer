@@ -433,6 +433,41 @@ describe('失败原因展开', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('HTTP 适配器跟随重定向时携带 Set-Cookie（北交所反爬）', async () => {
+    const originalFetch = globalThis.fetch;
+    const cookies: string[] = [];
+    let call = 0;
+    globalThis.fetch = (async (_url, init) => {
+      const headers = new Headers(init?.headers as HeadersInit);
+      cookies.push(headers.get('cookie') ?? '');
+      call += 1;
+      if (call === 1) {
+        return new Response('', {
+          status: 302,
+          headers: {
+            Location: 'https://www.bse.cn/nqxxController/nqxxCnzq.do',
+            'Set-Cookie': 'C3VK=abc; Path=/',
+          },
+        });
+      }
+      return new Response('{"ok":true}', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    try {
+      const fetchText = createDefaultFetchText(1000);
+      const text = await fetchText({
+        url: 'https://www.bse.cn/nqxxController/nqxxCnzq.do',
+        method: 'POST',
+      });
+      expect(text).toBe('{"ok":true}');
+      expect(cookies).toHaveLength(2);
+      expect(cookies[0]).toBe('');
+      expect(cookies[1]).toContain('C3VK=abc');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
 
 describe('除权除息判定', () => {

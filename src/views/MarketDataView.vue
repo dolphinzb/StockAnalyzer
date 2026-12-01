@@ -21,8 +21,9 @@
  * - 全量回填与增量更新互斥，按钮按状态禁用
  */
 
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import type { MarketDataKind, MarketSyncState } from '../../shared/types';
+import Modal from '../components/Modal.vue';
 import { useMarketDataSync } from '../composables/useMarketDataSync';
 
 defineOptions({
@@ -40,6 +41,14 @@ const {
   runIncremental,
   retryFailed,
 } = useMarketDataSync();
+
+const showIncrementalConfirm = ref(false);
+
+/** 确认已刷新证券池后执行增量更新 */
+function confirmIncremental(): void {
+  showIncrementalConfirm.value = false;
+  void runIncremental();
+}
 
 /** 控制状态 → 中文标签 */
 const STATE_LABELS: Record<MarketSyncState, string> = {
@@ -239,7 +248,11 @@ const stateClass = computed(() => `state-${state.value}`);
           </div>
         </dl>
         <div class="action-buttons">
-          <button class="btn btn-primary" :disabled="!canRunIncremental" @click="runIncremental">
+          <button
+            class="btn btn-primary"
+            :disabled="!canRunIncremental"
+            @click="showIncrementalConfirm = true"
+          >
             增量更新
           </button>
         </div>
@@ -279,6 +292,19 @@ const stateClass = computed(() => `state-${state.value}`);
       </table>
       <p v-else class="empty">暂无失败任务</p>
     </section>
+
+    <Modal
+      v-model="showIncrementalConfirm"
+      title="增量更新前确认"
+      :close-on-overlay-click="true"
+    >
+      <p>执行增量更新前，请先点击“刷新证券池”以纳入当天新上市证券。</p>
+      <p class="muted">若尚未刷新，新上市证券可能没有日线任务，导致本次增量漏数据。</p>
+      <template #footer>
+        <button class="btn btn-secondary" @click="showIncrementalConfirm = false">尚未刷新</button>
+        <button class="btn btn-primary" @click="confirmIncremental">我已刷新</button>
+      </template>
+    </Modal>
   </div>
 </template>
 

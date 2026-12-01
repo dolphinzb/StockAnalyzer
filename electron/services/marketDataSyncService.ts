@@ -281,21 +281,108 @@ export function describeSyncError(error: unknown): string {
   return chain.join(' <- cause: ');
 }
 
+/** 需要手动跟随并携带 Cookie 的状态码 */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+/** 浏览器风格 Headers，Node 18+ 提供 getSetCookie */
+type CookieHeaders = Headers & { getSetCookie?: () => string[] };
+
 /**
  * 默认 HTTP 实现（Node/Electron 全局 fetch + 超时 + Retry-After 透出）
+ * 手动跟随重定向并维护按 origin 隔离的 Cookie（北交所接口依赖该 Cookie 反爬校验）
  */
 export function createDefaultFetchText(timeoutMs = 30000): MarketHttpFetch {
+  const cookieJar = new Map<string, Map<string, string>>();
+
+  const originOf = (url: string): string => new URL(url).origin;
+
+  const storeCookies = (url: string, headers: Headers): void => {
+    const extended = headers as CookieHeaders;
+    const values =
+      typeof extended.getSetCookie === 'function'
+        ? extended.getSetCookie()
+        : [headers.get('set-cookie') ?? ''].filter(value => value !== '');
+    if (values.length === 0) {
+      return;
+    }
+    const origin = originOf(url);
+    const jar = cookieJar.get(origin) ?? new Map<string, string>();
+    for (const raw of values) {
+      const pair = raw.split(';', 1)[0].trim();
+      const separator = pair.indexOf('=');
+      if (separator <= 0) {
+        continue;
+      }
+      const name = pair.slice(0, separator).trim();
+      const value = pair.slice(separator + 1).trim();
+      if (name === '' || value === '') {
+        continue;
+      }
+      const expired = /(?:^|;)\s*max-age=0(?:;|$)/i.test(raw) || /expires=Thu,\s*01 Jan 1970/i.test(raw);
+      if (expired) {
+        jar.delete(name);
+      } else {
+        jar.set(name, value);
+      }
+    }
+    if (jar.size > 0) {
+      cookieJar.set(origin, jar);
+    } else {
+      cookieJar.delete(origin);
+    }
+  };
+
+  const cookieHeaderFor = (url: string): string | null => {
+    const jar = cookieJar.get(originOf(url));
+    if (!jar || jar.size === 0) {
+      return null;
+    }
+    const parts: string[] = [];
+    jar.forEach((value, name) => {
+      parts.push(`${name}=${value}`);
+    });
+    return parts.join('; ');
+  };
+
   return async request => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let response: Awaited<ReturnType<typeof fetch>>;
+    let response!: Awaited<ReturnType<typeof fetch>>;
     try {
-      response = await fetch(request.url, {
-        method: request.method ?? 'GET',
-        headers: request.headers,
-        body: request.body,
-        signal: controller.signal,
-      });
+      let currentUrl = request.url;
+      let currentMethod = request.method ?? 'GET';
+      let currentBody = request.body;
+      for (let hop = 0; hop <= 5; hop += 1) {
+        const headers: Record<string, string> = { ...(request.headers ?? {}) };
+        const existingCookie = headers.Cookie ?? headers.cookie;
+        const cookie = [existingCookie, cookieHeaderFor(currentUrl)].filter(Boolean).join('; ');
+        delete headers.cookie;
+        if (cookie !== '') {
+          headers.Cookie = cookie;
+        }
+        response = await fetch(currentUrl, {
+          method: currentMethod,
+          headers,
+          body: currentMethod === 'GET' ? undefined : currentBody,
+          signal: controller.signal,
+          redirect: 'manual',
+        });
+        storeCookies(currentUrl, response.headers);
+        const location = response.headers.get('location');
+        if (location === null || !REDIRECT_STATUSES.has(response.status)) {
+          break;
+        }
+        if (hop === 5) {
+          throw new Error('重定向次数过多');
+        }
+        currentUrl = new URL(location, currentUrl).toString();
+        if (
+          response.status === 303 ||
+          ((response.status === 301 || response.status === 302) && currentMethod === 'POST')
+        ) {
+          currentMethod = 'GET';
+          currentBody = undefined;
+        }
+      }
     } catch (error) {
       // Node fetch 的网络错误 message 通常只是 "fetch failed"，补上 URL 与底层 cause
       const original = error as (Error & { retryAfterMs?: number; status?: number }) | null;

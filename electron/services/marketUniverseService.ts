@@ -132,11 +132,11 @@ export function normalizeDate(value: unknown): string | null {
   if (text === '') {
     return null;
   }
-  const digits = text.replace(/[^\d]/g, '');
-  if (digits.length !== 8) {
+  const dateMatch = /(\d{4})[-/.]?(\d{1,2})[-/.]?(\d{1,2})/.exec(text);
+  if (dateMatch === null) {
     return null;
   }
-  const iso = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+  const iso = `${dateMatch[1]}-${dateMatch[2].padStart(2, '0')}-${dateMatch[3].padStart(2, '0')}`;
   const parsed = new Date(`${iso}T00:00:00Z`);
   if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== iso) {
     return null;
@@ -262,7 +262,7 @@ export function parseBseRows(rows: unknown, isDelisted: boolean): ParsedSecurity
       code,
       exchange,
       name: name !== '' ? name : code,
-      listDate: normalizeDate(pick(row, ['上市日期', 'xxssrq', 'ssrq'])),
+      listDate: normalizeDate(pick(row, ['上市日期', 'xxgprq', 'fxssrq', 'xxssrq', 'ssrq'])),
       delistDate: null,
       isActive: !isDelisted,
       codeSource: isDelisted ? 'manual' : 'bse_name',
@@ -442,16 +442,25 @@ export async function fetchBseSecurities(deps: UniverseDeps, isDelisted: boolean
       log.warn('北交所名录返回非 JSON，终止分页');
       break;
     }
-    const root = payload as { data?: unknown; content?: unknown; page?: { totalPages?: number } };
+    const root = Array.isArray(payload) ? payload[0] : payload;
+    const block = (root ?? {}) as {
+      data?: unknown;
+      content?: unknown;
+      page?: { totalPages?: number };
+      totalPages?: number;
+    };
     const rows =
-      (root.data as { content?: unknown } | undefined)?.content ??
-      (Array.isArray(root.data) ? root.data : undefined) ??
-      root.content;
+      (block.data as { content?: unknown } | undefined)?.content ??
+      (Array.isArray(block.data) ? block.data : undefined) ??
+      block.content;
     const parsed = parseBseRows(rows, false);
     collected.push(...parsed);
 
     const totalPages = Number(
-      (root.data as { page?: { totalPages?: number } } | undefined)?.page?.totalPages ?? 0
+      (block.data as { page?: { totalPages?: number } } | undefined)?.page?.totalPages ??
+        block.page?.totalPages ??
+        block.totalPages ??
+        0
     );
     if (parsed.length === 0 || page + 1 >= totalPages) {
       break;
@@ -502,19 +511,24 @@ export async function enrichMissingNames(
  */
 export async function fetchEastmoneyListingDate(
   deps: UniverseDeps,
-  code: string
+  code: string,
+  exchange: MarketExchange
 ): Promise<string | null> {
-  const params = new URLSearchParams({ code, type: 'HSF10' });
+  const fullCode = toSdkCode(code, exchange);
+  const params = new URLSearchParams({ code: fullCode, type: 'HSF10' });
   const text = await deps.fetchText({
     url: `https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax?${params.toString()}`,
     headers: {
-      Referer: `https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/Index?type=web&code=${code}`,
+      Referer: `https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/Index?type=web&code=${fullCode}`,
       'User-Agent': 'Mozilla/5.0',
     },
   });
-  const payload = parseJsonPayload(text) as { jbzl?: Array<Record<string, unknown>> };
-  const row = payload.jbzl?.[0];
-  return row ? normalizeDate(row.LISTING_DATE) : null;
+  const payload = parseJsonPayload(text) as {
+    fxxg?: Array<Record<string, unknown>>;
+    jbzl?: Array<Record<string, unknown>>;
+  };
+  const listingDate = payload.fxxg?.[0]?.LISTING_DATE ?? payload.jbzl?.[0]?.LISTING_DATE;
+  return normalizeDate(listingDate);
 }
 
 /**
@@ -641,7 +655,7 @@ export async function syncSecuritiesUniverse(
   const missingListDate = parsedLike.filter(item => item.isActive && item.listDate === null);
   for (const item of missingListDate.slice(0, F10_FALLBACK_LIMIT)) {
     try {
-      const listDate = await fetchEastmoneyListingDate(deps, item.code);
+      const listDate = await fetchEastmoneyListingDate(deps, item.code, item.exchange);
       if (listDate) {
         item.listDate = listDate;
       }

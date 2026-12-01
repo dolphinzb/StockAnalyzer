@@ -23,10 +23,13 @@ import {
 } from '../../electron/marketDatabase';
 import {
   enrichMissingNames,
+  fetchBseSecurities,
+  fetchEastmoneyListingDate,
   fetchSseSecurities,
   fetchSzseSecurities,
   inferExchange,
   isAShareCode,
+  normalizeDate,
   parseBseRows,
   parseSdkCodes,
   parseSseRows,
@@ -137,6 +140,11 @@ describe('交易所名录字段映射', () => {
 
   it('HTML 剥离与空白压缩', () => {
     expect(stripHtml('<a href="#">  贵州 &nbsp;茅台 </a>')).toBe('贵州 茅台');
+  });
+
+  it('日期归一化兼容带时间的东财 F10 值', () => {
+    expect(normalizeDate('2020-12-23 00:00:00')).toBe('2020-12-23');
+    expect(normalizeDate('20201223')).toBe('2020-12-23');
   });
 
   it('SDK 代码列表识别带前缀与纯数字', () => {
@@ -272,6 +280,40 @@ describe('交易所名录抓取', () => {
       delistDate: '2002-06-14',
       codeSource: 'szse_delist',
     });
+  });
+
+  it('北交所名录读取 JSONP 分页块与 xxgprq 日期字段', async () => {
+    const rows = await fetchBseSecurities(
+      makeDeps(async () => {
+        const payload = [{ content: [{ xxzqdm: '920000', xxzqjc: '安徽凤凰', xxgprq: '20201223' }], totalPages: 1 }];
+        return `null(${JSON.stringify(payload)})`;
+      }),
+      false
+    );
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      code: '920000',
+      exchange: 'BJ',
+      name: '安徽凤凰',
+      listDate: '2020-12-23',
+      codeSource: 'bse_name',
+    });
+  });
+
+  it('东财 F10 兜底按市场前缀请求并从 fxxg 读取上市日期', async () => {
+    const urls: string[] = [];
+    const date = await fetchEastmoneyListingDate(
+      makeDeps(async request => {
+        urls.push(request.url);
+        return JSON.stringify({ fxxg: [{ LISTING_DATE: '2020-12-23 00:00:00' }] });
+      }),
+      '920000',
+      'BJ'
+    );
+
+    expect(new URL(urls[0]).searchParams.get('code')).toBe('bj920000');
+    expect(date).toBe('2020-12-23');
   });
 });
 

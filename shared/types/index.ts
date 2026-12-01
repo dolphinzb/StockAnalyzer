@@ -1095,6 +1095,45 @@ export interface MarketFailedTask {
   nextRetryAt: string | null;
 }
 
+/** 停复牌数据状态 */
+export type SuspensionDataState = 'ok' | 'stale' | 'unavailable';
+
+/** 当日停牌/复牌清单项 */
+export interface MarketSuspensionItem {
+  /** 6 位证券代码 */
+  stockCode: string;
+  /** 证券名称 */
+  stockName: string;
+  /** 停牌起始日（YYYY-MM-DD） */
+  suspendDate: string;
+  /** 预计复牌日（YYYY-MM-DD），仅展示 */
+  expectedResumeDate: string | null;
+  /** 已确认复牌日（YYYY-MM-DD），未复牌为 null */
+  actualResumeDate: string | null;
+  /** 停牌原因 */
+  reason: string | null;
+}
+
+/** 当日停复牌状态（market:suspension:status 返回体） */
+export interface MarketSuspensionStatus {
+  /** 最新交易日（YYYY-MM-DD） */
+  latestTradeDate: string | null;
+  /** 当日仍在停牌的证券数 */
+  suspendedCount: number;
+  /** 当日新增停牌数 */
+  newlySuspendedCount: number;
+  /** 当日复牌数 */
+  resumedCount: number;
+  /** 当日停牌清单 */
+  suspended: MarketSuspensionItem[];
+  /** 当日复牌清单 */
+  resumed: MarketSuspensionItem[];
+  /** 停复牌数据状态 */
+  dataState: SuspensionDataState;
+  /** 最近成功采集时间（ISO 字符串），从未成功为 null */
+  updatedAt: string | null;
+}
+
 /** 行情库同步状态（market:sync:status 返回体） */
 export interface MarketSyncStatus {
   state: MarketSyncState;
@@ -1104,12 +1143,26 @@ export interface MarketSyncStatus {
   running: number;
   success: number;
   failed: number;
-  /** 所有待补任务起点的最小值（YYYY-MM-DD） */
+  /** 所有真实待补任务起点的最小值（YYYY-MM-DD），不含停牌覆盖任务 */
   earliestMissingDate: string | null;
   /** 最新交易日（YYYY-MM-DD） */
   latestTradeDate: string | null;
-  /** 待补任务数 */
+  /** 真实待补任务数，不含停牌覆盖任务 */
   incrementalTaskCount: number;
+  /** 来自停复牌事件的当日停牌数 */
+  suspendedCount: number;
+  /** 当日新增停牌数 */
+  newlySuspendedCount: number;
+  /** 当日复牌数 */
+  resumedCount: number;
+  /** 因已确认停牌覆盖而排除的任务数 */
+  suspensionCoveredTaskCount: number;
+  /** 停牌覆盖任务中最早的缺失首日（YYYY-MM-DD） */
+  suspensionCoveredEarliestDate: string | null;
+  /** 停复牌数据状态 */
+  suspensionDataState: SuspensionDataState;
+  /** 停复牌数据最近成功采集时间（ISO 字符串） */
+  suspensionDataUpdatedAt: string | null;
   currentTaskKey: string | null;
   currentStockCode: string | null;
   currentStockName: string | null;
@@ -1196,6 +1249,8 @@ export interface MarketDataAPI {
   refreshUniverse(): Promise<MarketSyncControlResult>;
   runIncremental(): Promise<MarketSyncControlResult>;
   retryFailed(): Promise<MarketSyncControlResult>;
+  getSuspensionStatus(): Promise<MarketSuspensionStatus>;
+  refreshSuspensions(): Promise<MarketSyncControlResult>;
   listSecurities(query?: SecuritiesDirectoryQuery): Promise<SecuritiesDirectoryPage>;
   queryKline(query: MarketKlineQuery): Promise<MarketKlineBar[]>;
 }

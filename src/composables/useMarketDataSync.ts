@@ -8,7 +8,12 @@
  */
 
 import { onMounted, onUnmounted, ref } from 'vue';
-import type { MarketDataAPI, MarketSyncControlResult, MarketSyncStatus } from '../../shared/types';
+import type {
+  MarketDataAPI,
+  MarketSuspensionStatus,
+  MarketSyncControlResult,
+  MarketSyncStatus,
+} from '../../shared/types';
 import { useToast } from './useToast';
 
 declare global {
@@ -36,9 +41,11 @@ export type MarketControlAction = 'start' | 'incremental' | 'refresh-universe' |
 
 export function useMarketDataSync() {
   const status = ref<MarketSyncStatus | null>(null);
+  const suspensionStatus = ref<MarketSuspensionStatus | null>(null);
   const loading = ref(false);
   const actionPending = ref<MarketControlAction | null>(null);
   const loadError = ref<string | null>(null);
+  const suspensionError = ref<string | null>(null);
   const { showToast } = useToast();
 
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -80,6 +87,40 @@ export function useMarketDataSync() {
       loadError.value = error instanceof Error ? error.message : String(error);
     } finally {
       reschedule();
+    }
+  }
+
+  /** 只读加载停复牌清单，不触发网络刷新 */
+  async function loadSuspensionStatus(): Promise<void> {
+    const target = api();
+    if (!target) {
+      return;
+    }
+    try {
+      suspensionStatus.value = await target.getSuspensionStatus();
+      suspensionError.value = null;
+    } catch (error) {
+      suspensionError.value = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /** 刷新停复牌数据并重新读取清单；失败不阻塞行情同步状态轮询 */
+  async function refreshSuspensions(): Promise<void> {
+    const target = api();
+    if (!target) {
+      return;
+    }
+    try {
+      const result = await target.refreshSuspensions();
+      if (!result.success) {
+        suspensionError.value = result.error ?? '刷新停复牌数据失败';
+      } else {
+        suspensionError.value = null;
+      }
+    } catch (error) {
+      suspensionError.value = error instanceof Error ? error.message : String(error);
+    } finally {
+      await loadSuspensionStatus();
     }
   }
 
@@ -127,6 +168,9 @@ export function useMarketDataSync() {
         showToast(result.error, 'error');
       }
       await refresh();
+      if (typeof target.getSuspensionStatus === 'function') {
+        await loadSuspensionStatus();
+      }
       return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -158,11 +202,11 @@ export function useMarketDataSync() {
     return runControl('retry', target => target.retryFailed(), '已重试失败任务');
   }
 
-  /** 手动刷新（按钮） */
+  /** 手动刷新（按钮）：同时刷新同步状态与停复牌快照 */
   async function manualRefresh(): Promise<void> {
     loading.value = true;
     try {
-      await refresh();
+      await Promise.all([refresh(), refreshSuspensions()]);
     } finally {
       loading.value = false;
     }
@@ -170,6 +214,8 @@ export function useMarketDataSync() {
 
   onMounted(() => {
     void refresh();
+    // 页面打开时按需刷新停复牌数据；失败只提示，不影响同步状态轮询
+    void refreshSuspensions();
     startPolling();
   });
 
@@ -179,10 +225,14 @@ export function useMarketDataSync() {
 
   return {
     status,
+    suspensionStatus,
     loading,
     actionPending,
     loadError,
+    suspensionError,
     refresh,
+    loadSuspensionStatus,
+    refreshSuspensions,
     manualRefresh,
     startFullBackfill,
     refreshUniverse,

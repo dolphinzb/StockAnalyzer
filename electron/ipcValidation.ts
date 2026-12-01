@@ -308,6 +308,8 @@ export const SCHEMAS = {
   marketSyncRefreshUniverse: [],
   marketSyncIncremental: [],
   marketSyncRetryFailed: [],
+  marketSuspensionStatus: [],
+  marketSuspensionRefresh: [],
   // 证券名录查询：keyword 允许空白串（由 repository trim 后决定是否过滤）
   marketSecuritiesList: [
     v.object('query', {

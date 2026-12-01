@@ -16,6 +16,7 @@ import { getMarketDb, exportMarketSnapshot, getMarketMeta, setMarketMeta, type M
 import type {
   MarketDataKind,
   MarketFailedTask,
+  MarketSuspensionStatus,
   MarketSyncControlResult,
   MarketSyncMode,
   MarketSyncState,
@@ -23,16 +24,18 @@ import type {
 } from '../../shared/types';
 import {
   claimNextTask,
+  closeSuspensionEventsForBars,
   countDailyTasks,
   countSecurities,
   countTasks,
   countUnfinishedDailyTasks,
   getSecurity,
+  getSuspensionEventsRevision,
+  getSyncStateRevision,
   getTask,
   insertPendingTasks,
   insertQualityIssues,
   lastFailedError,
-  listDailyTasks,
   listFailedTasks,
   listSecurities,
   listStocksWithIncompleteFactors,
@@ -55,6 +58,7 @@ import {
   upsertDailyRaw,
   type MarketDailyRawRow,
   type MarketFactorRow,
+  type MarketIncrementalSummary,
   type MarketSecurityRow,
   type MarketTaskCounts,
   type MarketTaskRow,
@@ -105,6 +109,13 @@ import {
   mergeSohuFactors,
   type SohuFactorSet,
 } from './sohuAdjustment';
+import {
+  createMarketSuspensionService,
+  createUnavailableSuspensionService,
+  type MarketSuspensionService,
+  type SuspensionSnapshotView,
+} from './marketSuspensionService';
+import { createEastmoneySuspensionProvider } from './marketSuspensionProvider';
 
 /** 原始日线数据源标识 */
 export const DAILY_RAW_SOURCE = 'sohu_hisHq';
@@ -172,6 +183,8 @@ export interface MarketSyncDeps {
   db: MarketDatabase;
   sdk: MarketSdkLike;
   fetchText: MarketHttpFetch;
+  /** 停复牌服务；未注入时按不可用处理（不回退排除任何任务） */
+  suspension?: MarketSuspensionService;
   /** 当前时间（毫秒） */
   now?: () => number;
   /** 休眠（毫秒） */
@@ -197,6 +210,10 @@ export interface MarketSyncService {
   refreshUniverse(): Promise<MarketSyncControlResult>;
   /** 只重置 failed 任务并启动调度 */
   retryFailed(): Promise<MarketSyncControlResult>;
+  /** 查询当日停复牌状态 */
+  getSuspensionStatus(): MarketSuspensionStatus;
+  /** 按需刷新停复牌数据 */
+  refreshSuspensions(): Promise<MarketSyncControlResult>;
   /** 进程启动恢复：running → pending，控制状态 idle，不自动继续 */
   recover(): void;
   /** 停止调度（应用退出） */
@@ -507,6 +524,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   const now = deps.now ?? (() => Date.now());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   const random = deps.random ?? Math.random;
+  const suspension = deps.suspension ?? createUnavailableSuspensionService();
 
   let schedulerPromise: Promise<void> | null = null;
   let stopped = false;
@@ -514,6 +532,17 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   let current: { taskKey: string | null; stockCode: string | null } | null = null;
   let lastError: string | null = null;
   let calendarCache: string[] | null = null;
+
+  /** 停牌缺失分类汇总缓存；sync_state / suspension_events 变化时失效 */
+  let summaryCache:
+    | {
+        latestTradeDate: string;
+        syncRevision: number;
+        suspensionRevision: number;
+        suspensionStateKey: string;
+        summary: MarketIncrementalSummary;
+      }
+    | null = null;
 
   const nowSec = (): number => Math.floor(now() / 1000);
 
@@ -583,6 +612,41 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       calendarCache = listTradingCalendar(db);
     }
     return calendarCache;
+  };
+
+  /** 读取停复牌快照；服务未注入时返回不可用状态 */
+  const getSuspensionSnapshot = (latestTradeDate: string): SuspensionSnapshotView =>
+    suspension.getSnapshot(latestTradeDate);
+
+  /** 汇总增量任务；只有 sync_state / suspension_events 变化时才重新分类 */
+  const getIncrementalSummary = (latestTradeDate: string): MarketIncrementalSummary => {
+    const syncRevision = getSyncStateRevision(db);
+    const suspensionRevision = getSuspensionEventsRevision(db);
+    const snapshot = getSuspensionSnapshot(latestTradeDate);
+    const suspensionStateKey = `${snapshot.dataState}:${snapshot.updatedAt ?? ''}`;
+    if (
+      summaryCache !== null &&
+      summaryCache.latestTradeDate === latestTradeDate &&
+      summaryCache.syncRevision === syncRevision &&
+      summaryCache.suspensionRevision === suspensionRevision &&
+      summaryCache.suspensionStateKey === suspensionStateKey
+    ) {
+      return summaryCache.summary;
+    }
+
+    const summary = summarizeIncrementalTasks(db, latestTradeDate, {
+      calendar: getCalendar(),
+      suspensionEvents: snapshot.events,
+      suspensionDataState: snapshot.dataState,
+    });
+    summaryCache = {
+      latestTradeDate,
+      syncRevision,
+      suspensionRevision,
+      suspensionStateKey,
+      summary,
+    };
+    return summary;
   };
 
   const getLatestTradeDate = (): string | null =>
@@ -929,6 +993,18 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
 
     if (newBars.length > 0) {
       upsertDailyRaw(db, stockCode, newBars, DAILY_RAW_SOURCE, nowSec());
+      // 复牌后首根有效日线可关闭未关闭的停牌事件；失败不影响行情写入，
+      // 下一次停复牌刷新仍可按明确复牌日/快照缺席补关。
+      try {
+        closeSuspensionEventsForBars(
+          db,
+          stockCode,
+          newBars.map(bar => bar.tradeDate),
+          nowSec()
+        );
+      } catch (error) {
+        log.warn(`关闭停牌事件失败（不阻断行情写入）: ${stockCode} ${describeSyncError(error)}`);
+      }
       // 周/月派生只依赖原始日线；从受影响周期开始重建
       rebuildDerivedPeriods(db, stockCode, 'weekly', {
         fromDate: startIso,
@@ -1042,6 +1118,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       }
     }
     setMarketMeta(entries, db);
+    summaryCache = null;
     log.info(
       `行情库同步结束（${mode} / ${state}）: 共 ${counts.total}，成功 ${counts.success}，失败 ${counts.failed}`
     );
@@ -1168,28 +1245,12 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     );
   };
 
-  /** 计算增量补跑需要重置的任务键 */
-  const computeIncrementalTaskKeys = (latestTradeDate: string): string[] => {
-    const calendar = getCalendar();
-    const activeCodes = new Set(listSecurities(db, { activeOnly: true }).map(row => row.code));
-    const keys: string[] = [];
-
-    for (const task of listDailyTasks(db)) {
-      const stockCode = task.stockCode;
-      if (!stockCode || !activeCodes.has(stockCode)) {
-        continue;
-      }
-      if (!task.lastSuccessDate) {
-        continue;
-      }
-      const next = nextTradingDay(calendar, task.lastSuccessDate);
-      if (!next || next > latestTradeDate) {
-        continue;
-      }
-      keys.push(buildTaskKey(stockCode, task.dataKind));
-    }
-    return keys;
-  };
+  /**
+   * 增量补跑需要重置的任务键。
+   * 只取真实缺口；停牌覆盖任务保留断点，但不发请求。
+   */
+  const computeIncrementalTaskKeys = (summary: MarketIncrementalSummary): string[] =>
+    summary.realGapTaskKeys;
 
   const service: MarketSyncService = {
     getStatus(): MarketSyncStatus {
@@ -1201,9 +1262,13 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
 
       let earliestMissingDate: string | null = null;
       let incrementalTaskCount = 0;
+      let suspensionCoveredTaskCount = 0;
+      let suspensionCoveredEarliestDate: string | null = null;
       if (latest) {
-        const summary = summarizeIncrementalTasks(db, latest);
+        const summary = getIncrementalSummary(latest);
         incrementalTaskCount = summary.behindCount;
+        suspensionCoveredTaskCount = summary.suspensionCoveredTaskCount;
+        suspensionCoveredEarliestDate = summary.suspensionCoveredEarliestDate;
         if (summary.earliestLastSuccess) {
           const next = nextTradingDay(calendar, summary.earliestLastSuccess);
           if (next && next <= latest) {
@@ -1211,6 +1276,9 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           }
         }
       }
+      const suspensionStatus = latest
+        ? suspension.getStatus(latest)
+        : suspension.getStatus();
 
       const securityCache = new Map<string, string | null>();
       const nameOf = (code: string | null): string | null => {
@@ -1244,6 +1312,13 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         earliestMissingDate,
         latestTradeDate: latest,
         incrementalTaskCount,
+        suspendedCount: suspensionStatus.suspendedCount,
+        newlySuspendedCount: suspensionStatus.newlySuspendedCount,
+        resumedCount: suspensionStatus.resumedCount,
+        suspensionCoveredTaskCount,
+        suspensionCoveredEarliestDate,
+        suspensionDataState: suspensionStatus.dataState,
+        suspensionDataUpdatedAt: suspensionStatus.updatedAt,
         currentTaskKey: current?.taskKey ?? null,
         currentStockCode: current?.stockCode ?? null,
         currentStockName: nameOf(current?.stockCode ?? null),
@@ -1315,7 +1390,17 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           return { success: false, error: '交易日历为空，请先执行全量回填' };
         }
 
-        const summary = summarizeIncrementalTasks(db, latest);
+        // 增量前做一次有界刷新；失败不阻断行情下载，缺失统计会保守回退。
+        try {
+          const refreshResult = await suspension.refresh(latest);
+          if (!refreshResult.success) {
+            log.warn(`增量前刷新停复牌数据失败，按保守口径继续: ${refreshResult.error ?? '未知错误'}`);
+          }
+        } catch (error) {
+          log.warn(`增量前刷新停复牌数据异常，按保守口径继续: ${describeSyncError(error)}`);
+        }
+
+        const summary = getIncrementalSummary(latest);
         if (summary.activeTaskCount === 0) {
           return { success: false, error: '尚未生成日线任务，请先执行全量回填' };
         }
@@ -1330,11 +1415,12 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           return { success: true };
         }
 
-        const taskKeys = computeIncrementalTaskKeys(latest);
+        const taskKeys = computeIncrementalTaskKeys(summary);
         if (taskKeys.length === 0) {
           return { success: true };
         }
         setTasksPending(db, taskKeys, nowSec());
+        summaryCache = null;
         setControl('running', 'incremental');
         startScheduler();
         log.info(`增量补跑启动: ${taskKeys.length} 个任务，终点 ${latest}`);
@@ -1418,9 +1504,19 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       }
     },
 
+    getSuspensionStatus(): MarketSuspensionStatus {
+      const latest = getLatestTradeDate();
+      return suspension.getStatus(latest ?? undefined);
+    },
+
+    async refreshSuspensions(): Promise<MarketSyncControlResult> {
+      return suspension.refresh();
+    },
+
     recover(): void {
       const reset = resetInterruptedTasks(db, nowSec());
       calendarCache = null;
+      summaryCache = null;
       current = null;
       lastError = null;
       if (reset > 0) {
@@ -1455,6 +1551,11 @@ export function getMarketSyncService(): MarketSyncService {
     const sdkRps = configuredRps === null ? undefined : Number(configuredRps);
 
     const klineClient = createSohuKlineClient();
+    const fetchText = createDefaultFetchText();
+    const suspension = createMarketSuspensionService({
+      db,
+      provider: createEastmoneySuspensionProvider({ fetchText }),
+    });
 
     singleton = createMarketSyncService({
       db,
@@ -1462,7 +1563,8 @@ export function getMarketSyncService(): MarketSyncService {
         requestsPerSecond: clampRequestsPerSecond(sdkRps ?? undefined),
         klineClient,
       }),
-      fetchText: createDefaultFetchText(),
+      fetchText,
+      suspension,
       // 同步结束只导出元数据快照：全市场因子可达千万行，全量导出会占用大量内存与磁盘
       exportSnapshot: () => {
         exportMarketSnapshot(db, undefined, { includeFactorRows: false });

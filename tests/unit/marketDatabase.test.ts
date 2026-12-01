@@ -48,7 +48,7 @@ afterEach(() => {
 });
 
 describe('行情库初始化', () => {
-  it('新库创建全部表，user_version = 1，且不生成迁移前整库备份', async () => {
+  it('新库创建全部表，user_version = 2，且不生成迁移前整库备份', async () => {
     await initMarketDatabase();
 
     const dbPath = getMarketDatabasePath();
@@ -70,12 +70,13 @@ describe('行情库初始化', () => {
       'kline_weekly_raw',
       'meta',
       'securities',
+      'suspension_events',
       'sync_state',
       'trading_calendar',
     ]);
 
     const version = queryMarketValue<number>('PRAGMA user_version');
-    expect(Number(version)).toBe(1);
+    expect(Number(version)).toBe(2);
 
     // 行情库不做迁移前整库备份
     const backups = readdirSync(join(tempHome, '.stockanalyzer')).filter(name =>
@@ -99,7 +100,7 @@ describe('行情库初始化', () => {
     closeMarketDatabase();
     await initMarketDatabase();
 
-    expect(Number(queryMarketValue<number>('PRAGMA user_version'))).toBe(1);
+    expect(Number(queryMarketValue<number>('PRAGMA user_version'))).toBe(2);
   });
 });
 

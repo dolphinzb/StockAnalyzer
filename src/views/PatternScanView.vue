@@ -23,6 +23,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { REGISTRY } from '../../shared/patterns';
 import type { CandlestickPatternCode, KlineData, PatternDirection, PatternHit, TradeRecord } from '../../shared/types';
+import PatternMultiSelect from '../components/PatternMultiSelect.vue';
 import { useKlineChart, type TooltipInfo } from '../composables/useKlineChart';
 import { useToast } from '../composables/useToast';
 import { usePatternScanStore, type PatternScanAdjustType } from '../stores/patternScan';
@@ -51,13 +52,11 @@ const tooltipInfo = ref<TooltipInfo>({
   holdingCount: 0,
 });
 
-/** 形态筛选下拉使用的形态清单（按 candleCount 分组便于展示） */
+/** 形态多选面板使用的形态清单（选项文案含根数与方向） */
 const patternOptions = computed(() => {
   return REGISTRY.map(def => ({
     code: def.code as CandlestickPatternCode,
-    name: def.name,
-    direction: def.direction,
-    candleCount: def.candleCount,
+    label: `${def.name}（${def.candleCount}根 · ${directionLabel(def.direction)}）`,
   }));
 });
 
@@ -179,15 +178,6 @@ function applyDatePreset(index: number): void {
 function handleDirectionChange(event: Event): void {
   const target = event.target as HTMLSelectElement;
   store.setDirectionFilter(target.value as PatternDirection | 'all');
-}
-
-/**
- * 切换形态筛选
- */
-function handlePatternChange(event: Event): void {
-  const target = event.target as HTMLSelectElement;
-  const values = Array.from(target.selectedOptions).map(o => o.value);
-  store.setPatternFilter(values);
 }
 
 /**
@@ -354,15 +344,14 @@ onBeforeUnmount(() => {
           </select>
         </label>
 
-        <label class="control-label">
+        <div class="control-label">
           <span>形态</span>
-          <select class="select" :value="store.filters.patternCodes" multiple size="1" @change="handlePatternChange">
-            <option value="">全部形态</option>
-            <option v-for="opt in patternOptions" :key="opt.code" :value="opt.code">
-              {{ opt.name }}（{{ opt.candleCount }}根 · {{ directionLabel(opt.direction) }}）
-            </option>
-          </select>
-        </label>
+          <PatternMultiSelect
+            :options="patternOptions"
+            :model-value="store.filters.patternCodes"
+            @update:model-value="store.setPatternFilter"
+          />
+        </div>
 
         <button class="btn btn-ghost btn-sm" @click="handleResetFilters">重置筛选</button>
       </div>

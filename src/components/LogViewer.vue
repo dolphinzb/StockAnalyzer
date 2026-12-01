@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import AppIcon from './ui/AppIcon.vue';
 
-defineProps<{
+const props = defineProps<{
   content: string;
   isLoading: boolean;
   error: string | null;
@@ -9,6 +10,16 @@ defineProps<{
   /** 无内容时的提示文案，用于区分「该日期没有日志」与「日志文件为空」 */
   emptyText?: string;
 }>();
+
+/** K 线自动下载汇总日志行，需要突出显示 */
+const KLINE_SUMMARY_PATTERN = /(日线|周线|月线)自动下载完成:\s*共\s*\d+\s*只,\s*成功\s*\d+\s*只,\s*失败\s*\d+\s*只/;
+
+const lines = computed(() =>
+  props.content.split('\n').map((text) => ({
+    text,
+    isKlineSummary: KLINE_SUMMARY_PATTERN.test(text),
+  }))
+);
 </script>
 
 <template>
@@ -28,7 +39,7 @@ defineProps<{
       <span>{{ emptyText ?? '日志文件为空' }}</span>
     </div>
 
-    <pre v-else class="log-content">{{ content }}</pre>
+    <pre v-else class="log-content"><template v-for="(line, index) in lines" :key="index"><span :class="{ 'log-summary': line.isKlineSummary }">{{ line.text }}</span><template v-if="index < lines.length - 1">{{ '\n' }}</template></template></pre>
   </div>
 </template>
 
@@ -85,6 +96,11 @@ defineProps<{
   white-space: pre-wrap;
   word-break: break-all;
   user-select: text;
+}
+
+.log-summary {
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 @keyframes spin {

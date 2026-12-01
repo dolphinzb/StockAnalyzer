@@ -1372,6 +1372,8 @@ export interface MarketIncrementalSummary {
   suspensionCoveredEarliestDate: string | null;
   /** 真实待补任务键 */
   realGapTaskKeys: string[];
+  /** 真实待补任务的缺失首日，按任务键索引，供批量预取计算起点 */
+  gapStartByTaskKey: Record<string, string>;
   /** 停牌覆盖任务键 */
   suspensionCoveredTaskKeys: string[];
 }
@@ -1438,6 +1440,7 @@ export function summarizeIncrementalTasks(
   );
 
   const realGapTaskKeys: string[] = [];
+  const gapStartByTaskKey: Record<string, string> = {};
   const suspensionCoveredTaskKeys: string[] = [];
   let earliestLastSuccess: string | null = null;
   let suspensionCoveredEarliestDate: string | null = null;
@@ -1458,6 +1461,7 @@ export function summarizeIncrementalTasks(
     }
 
     realGapTaskKeys.push(item.taskKey);
+    gapStartByTaskKey[item.taskKey] = item.firstMissingDate;
     if (
       item.lastSuccessDate !== null &&
       (earliestLastSuccess === null || item.lastSuccessDate < earliestLastSuccess)
@@ -1474,6 +1478,7 @@ export function summarizeIncrementalTasks(
     suspensionCoveredTaskCount: suspensionCoveredTaskKeys.length,
     suspensionCoveredEarliestDate,
     realGapTaskKeys,
+    gapStartByTaskKey,
     suspensionCoveredTaskKeys,
   };
 }

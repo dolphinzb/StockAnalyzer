@@ -41,6 +41,11 @@ export const RATE_WINDOW_MS = 1000;
 /** 默认最小请求间隔：333ms，对应 3 req/s */
 export const DEFAULT_REQUEST_INTERVAL_MS = 333;
 
+/** 搜狐批量预取：每批最多证券数（实测 50 只/批稳定返回） */
+export const SOHU_BATCH_SIZE = 50;
+/** 搜狐批量预取代码级开关；关闭后增量更新回退为逐股请求 */
+export const SOHU_BATCH_ENABLED = true;
+
 /**
  * 并发数归一化：非法值回落默认值，超过上限收敛到上限
  */
@@ -323,6 +328,62 @@ export function previousTradingDay(calendar: readonly string[], date: string): s
     previous = candidate;
   }
   return previous;
+}
+
+/** 搜狐批量预取的单个任务输入 */
+export interface SohuBatchTaskInput {
+  stockCode: string;
+  /** 该证券的写入起点，即 last_success_date 的下一个交易日 */
+  firstMissingDate: string;
+}
+
+/** 一批搜狐日线请求计划；日期均为 YYYY-MM-DD */
+export interface SohuBatchPlan {
+  requestStartDate: string;
+  endDate: string;
+  stockCodes: string[];
+}
+
+/**
+ * 按请求起点分桶生成搜狐批量计划。
+ *
+ * 请求起点为 `firstMissingDate` 的上一交易日（与逐股增量一致），
+ * 用于识别区间首日是否除权除息。同一请求起点下按批量上限拆批。
+ */
+export function buildSohuBatchPlans(
+  tasks: readonly SohuBatchTaskInput[],
+  calendar: readonly string[],
+  endDate: string,
+  batchSize: number = SOHU_BATCH_SIZE
+): SohuBatchPlan[] {
+  const size = Number.isFinite(batchSize) && batchSize > 0 ? Math.floor(batchSize) : SOHU_BATCH_SIZE;
+  const buckets = new Map<string, string[]>();
+
+  for (const task of tasks) {
+    if (!task.stockCode || !task.firstMissingDate || task.firstMissingDate > endDate) {
+      continue;
+    }
+    const requestStartDate = previousTradingDay(calendar, task.firstMissingDate) ?? task.firstMissingDate;
+    const bucket = buckets.get(requestStartDate) ?? [];
+    bucket.push(task.stockCode);
+    buckets.set(requestStartDate, bucket);
+  }
+
+  const plans: SohuBatchPlan[] = [];
+  const sortedBuckets = Array.from(buckets.entries()).sort((left, right) =>
+    left[0].localeCompare(right[0])
+  );
+  for (const [requestStartDate, codes] of sortedBuckets) {
+    const sortedCodes = Array.from(new Set(codes)).sort();
+    for (let index = 0; index < sortedCodes.length; index += size) {
+      plans.push({
+        requestStartDate,
+        endDate,
+        stockCodes: sortedCodes.slice(index, index + size),
+      });
+    }
+  }
+  return plans;
 }
 
 /**

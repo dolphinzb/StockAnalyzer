@@ -8,7 +8,7 @@
  * 因此本适配器收到复权请求时显式报错，避免再次出现「为复权类型重复下载全历史」。
  */
 
-import type { MarketKlineItem } from './marketSdkClient';
+import type { MarketKlineItem, MarketSdkLike } from './marketSdkClient';
 
 export const SOHU_HISTORY_URL = 'https://q.stock.sohu.com/hisHq';
 export const SOHU_EARLIEST_START_DATE = '19900101';
@@ -25,6 +25,19 @@ export interface SohuKlineClientOptions {
 interface CachedRequest {
   promise: Promise<MarketKlineItem[]>;
   createdAt: number;
+}
+
+/** 搜狐客户端：单股兜底 + 批量原始日线 */
+export interface SohuBatchKlineClient extends Pick<MarketSdkLike, 'getHistoryKline'> {
+  getHistoryKlines(
+    symbols: readonly string[],
+    options: {
+      period: 'daily';
+      adjust: '';
+      startDate?: string;
+      endDate?: string;
+    }
+  ): Promise<Map<string, MarketKlineItem[]>>;
 }
 
 function pad2(value: number): string {
@@ -53,9 +66,13 @@ export function toSohuCode(symbol: string): string {
   return `cn_${code}`;
 }
 
-export function buildSohuHistoryUrl(sohuCode: string, startDate: string, endDate: string): string {
+export function buildSohuHistoryUrls(
+  sohuCodes: readonly string[],
+  startDate: string,
+  endDate: string
+): string {
   const params = new URLSearchParams({
-    code: sohuCode,
+    code: sohuCodes.join(','),
     start: startDate,
     end: endDate,
     period: 'd',
@@ -64,6 +81,10 @@ export function buildSohuHistoryUrl(sohuCode: string, startDate: string, endDate
     rt: 'json',
   });
   return `${SOHU_HISTORY_URL}?${params.toString()}`;
+}
+
+export function buildSohuHistoryUrl(sohuCode: string, startDate: string, endDate: string): string {
+  return buildSohuHistoryUrls([sohuCode], startDate, endDate);
 }
 
 export function decodeSohuResponseBody(buffer: ArrayBuffer): string {
@@ -101,30 +122,23 @@ function computeAmplitude(bars: readonly MarketKlineItem[]): MarketKlineItem[] {
   });
 }
 
-/** 解析搜狐响应并按日期升序去重；第 11 字段忽略。 */
-export function parseSohuHistory(text: string): MarketKlineItem[] {
-  const payload = JSON.parse(text) as Array<{
-    status?: number;
-    code?: string;
-    msg?: string;
-    hq?: unknown[];
-  }>;
-  if (!Array.isArray(payload)) {
-    throw new Error('搜狐历史数据响应不是数组');
+interface SohuHistoryEntry {
+  status?: number;
+  code?: string;
+  msg?: string;
+  hq?: unknown[];
+}
+
+function parseSohuEntry(entry: SohuHistoryEntry): MarketKlineItem[] {
+  if (entry.status === 2 && /non-existent/i.test(String(entry.msg ?? ''))) {
+    return [];
   }
-  if (payload.length === 0) {
-    throw new Error('搜狐历史数据响应为空');
+  if (entry.status !== 0) {
+    throw new Error(`搜狐返回异常状态 ${String(entry.status)}: ${entry.code ?? ''}`);
   }
 
   const byDate = new Map<string, MarketKlineItem>();
-  for (const entry of payload) {
-    if (entry.status === 2 && /non-existent/i.test(String(entry.msg ?? ''))) {
-      continue;
-    }
-    if (entry.status !== 0) {
-      throw new Error(`搜狐返回异常状态 ${String(entry.status)}: ${entry.code ?? ''}`);
-    }
-    if (!Array.isArray(entry.hq)) continue;
+  if (Array.isArray(entry.hq)) {
     for (const row of entry.hq) {
       if (!Array.isArray(row) || row.length < 10) continue;
       const rawDate = String(row[0] ?? '').replace(/-/g, '');
@@ -151,6 +165,43 @@ export function parseSohuHistory(text: string): MarketKlineItem[] {
   return computeAmplitude(sorted);
 }
 
+/**
+ * 解析批量搜狐响应，按 `cn_xxxxxx` 分组；第 11 字段忽略。
+ *
+ * `{}` 表示本批无数据，返回空 Map；静默缺失的 code 不出现在 Map 中。
+ */
+export function parseSohuHistoryBatch(text: string): Map<string, MarketKlineItem[]> {
+  const payload = JSON.parse(text) as SohuHistoryEntry[] | Record<string, unknown>;
+  if (Array.isArray(payload)) {
+    if (payload.length === 0) {
+      throw new Error('搜狐历史数据响应为空');
+    }
+  } else if (payload && typeof payload === 'object' && Object.keys(payload).length === 0) {
+    return new Map();
+  } else {
+    throw new Error('搜狐历史数据响应不是数组');
+  }
+
+  const result = new Map<string, MarketKlineItem[]>();
+  for (const entry of payload as SohuHistoryEntry[]) {
+    if (entry.status === 2 && /non-existent/i.test(String(entry.msg ?? ''))) {
+      continue;
+    }
+    if (typeof entry.code !== 'string' || entry.code.trim() === '') {
+      throw new Error('搜狐历史数据响应缺少 code');
+    }
+    result.set(entry.code.trim(), parseSohuEntry(entry));
+  }
+  return result;
+}
+
+/** 解析单只证券的搜狐响应并按日期升序去重。 */
+export function parseSohuHistory(text: string): MarketKlineItem[] {
+  const byCode = parseSohuHistoryBatch(text);
+  const first = byCode.values().next();
+  return first.done ? [] : first.value;
+}
+
 async function defaultFetchBytes(url: string): Promise<ArrayBuffer> {
   const response = await fetch(url);
   if (!response.ok) {
@@ -171,10 +222,7 @@ function withContext(label: string, error: unknown): Error {
  * 请求缓存按 `symbol|startDate|endDate` 去重，用于同一证券的重试与并发去重；
  * 复权序列由同步服务在本地推导，因此不缓存任何因子。
  */
-export function createSohuKlineClient(options: SohuKlineClientOptions = {}): Pick<
-  import('./marketSdkClient').MarketSdkLike,
-  'getHistoryKline'
-> {
+export function createSohuKlineClient(options: SohuKlineClientOptions = {}): SohuBatchKlineClient {
   const fetchBytes = options.fetchBytes ?? defaultFetchBytes;
   const maxCacheEntries = options.maxCacheEntries ?? DEFAULT_MAX_CACHE_ENTRIES;
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
@@ -211,6 +259,30 @@ export function createSohuKlineClient(options: SohuKlineClientOptions = {}): Pic
     return promise;
   }
 
+  async function fetchBatchRaw(
+    symbols: readonly string[],
+    startDate: string,
+    endDate: string
+  ): Promise<Map<string, MarketKlineItem[]>> {
+    if (symbols.length === 0) {
+      return new Map();
+    }
+    const sohuCodes = symbols.map(toSohuCode);
+    const label = `sohu getHistoryKlines ${sohuCodes.length} symbols ${startDate}~${endDate}`;
+    const url = buildSohuHistoryUrls(sohuCodes, startDate, endDate);
+    try {
+      const buffer = await fetchBytes(url);
+      const byCode = parseSohuHistoryBatch(decodeSohuResponseBody(buffer));
+      const result = new Map<string, MarketKlineItem[]>();
+      symbols.forEach((symbol, index) => {
+        result.set(symbol, byCode.get(sohuCodes[index]) ?? []);
+      });
+      return result;
+    } catch (error) {
+      throw withContext(`${label} ${url}`, error);
+    }
+  }
+
   return {
     async getHistoryKline(symbol, itemOptions) {
       if (itemOptions.period !== 'daily') {
@@ -232,6 +304,21 @@ export function createSohuKlineClient(options: SohuKlineClientOptions = {}): Pic
         if (error instanceof Error && error.message.includes('sohu getHistoryKline')) throw error;
         throw withContext(label, error);
       }
+    },
+
+    async getHistoryKlines(symbols, itemOptions) {
+      if (itemOptions.period !== 'daily') {
+        throw new Error(`SOHU_UNSUPPORTED_PERIOD: ${itemOptions.period}`);
+      }
+      if (itemOptions.adjust !== '') {
+        throw new Error(
+          `SOHU_UNSUPPORTED_ADJUST: 搜狐适配器只提供原始日线，复权序列请在同步服务内由原始日线推导（${itemOptions.adjust}）`
+        );
+      }
+
+      const startDate = itemOptions.startDate ?? SOHU_EARLIEST_START_DATE;
+      const endDate = itemOptions.endDate ?? localYmd();
+      return fetchBatchRaw(symbols, startDate, endDate);
     },
   };
 }

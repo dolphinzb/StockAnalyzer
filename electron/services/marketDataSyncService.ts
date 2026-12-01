@@ -91,6 +91,8 @@ import {
   parseRetryAfter,
   previousTradingDay,
   runWorkerPool,
+  SOHU_BATCH_ENABLED,
+  buildSohuBatchPlans,
   ymdToIso,
   type RateLimiter,
 } from './marketSyncPolicy';
@@ -532,6 +534,8 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   let current: { taskKey: string | null; stockCode: string | null } | null = null;
   let lastError: string | null = null;
   let calendarCache: string[] | null = null;
+  /** 本次增量 run 的批量日线缓存；全量回填与跨 run 均不使用 */
+  const runDailyBarCache = new Map<string, DailyBarRow[]>();
 
   /** 停牌缺失分类汇总缓存；sync_state / suspension_events 变化时失效 */
   let summaryCache:
@@ -652,11 +656,18 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   const getLatestTradeDate = (): string | null =>
     latestTradingDay(getCalendar(), localTodayIso(now()));
 
+  /** 确保限速器已创建；批量预取发生在调度器启动前，不能依赖 runScheduler 初始化 */
+  const ensureLimiter = (): RateLimiter => {
+    if (!limiter) {
+      const rps = clampRequestsPerSecond(readMetaNumber(META_RPS, deps.requestsPerSecond));
+      limiter = createPacedRateLimiter({ intervalMs: intervalMsForRps(rps), now, sleep });
+    }
+    return limiter;
+  };
+
   /** 限速包裹：所有 HTTP / SDK 请求（含重试）都必须经过 */
   const limited = async <T>(fn: () => Promise<T>): Promise<T> => {
-    if (limiter) {
-      await limiter.acquire();
-    }
+    await ensureLimiter().acquire();
     return fn();
   };
 
@@ -674,14 +685,89 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   /** 带限速的 HTTP 视图 */
   const limitedFetch: MarketHttpFetch = request => limited(() => deps.fetchText(request));
 
+  /**
+   * 增量启动前批量预取真实缺口证券的原始日线。
+   *
+   * 批次失败只记录日志并保持缓存为空，由各任务的单股请求兜底；
+   * 不在这里复制重试/失败状态逻辑。
+   */
+  const prefetchIncrementalBars = async (
+    latestTradeDate: string,
+    summary: MarketIncrementalSummary
+  ): Promise<void> => {
+    if (!SOHU_BATCH_ENABLED) {
+      return;
+    }
+    const getHistoryKlines = deps.sdk.getHistoryKlines;
+    if (!getHistoryKlines) {
+      return;
+    }
+
+    const tasks: Array<{ stockCode: string; firstMissingDate: string }> = [];
+    for (const taskKey of summary.realGapTaskKeys) {
+      const stockCode = taskKey.split(':')[0];
+      const firstMissingDate = summary.gapStartByTaskKey[taskKey];
+      if (stockCode && firstMissingDate) {
+        tasks.push({ stockCode, firstMissingDate });
+      }
+    }
+
+    const plans = buildSohuBatchPlans(tasks, getCalendar(), latestTradeDate);
+    if (plans.length > 0) {
+      log.info(`搜狐批量日线预取开始: ${plans.length} 批，${tasks.length} 只`);
+    }
+    for (const plan of plans) {
+      const symbols: string[] = [];
+      for (const code of plan.stockCodes) {
+        const security = getSecurity(db, code);
+        if (security) {
+          symbols.push(sdkSymbol(security.code, security.exchange));
+        }
+      }
+      if (symbols.length === 0) {
+        continue;
+      }
+
+      try {
+        const bySymbol = await limited(() =>
+          getHistoryKlines(symbols, {
+            period: 'daily',
+            adjust: '',
+            startDate: isoToYmd(plan.requestStartDate),
+            endDate: isoToYmd(plan.endDate),
+          })
+        );
+        for (const symbol of symbols) {
+          runDailyBarCache.set(
+            symbol,
+            toDailyBars(bySymbol.get(symbol) ?? [], plan.requestStartDate, plan.endDate)
+          );
+        }
+      } catch (error) {
+        log.warn(
+          `搜狐批量日线预取失败（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}），回退单股: ${describeSyncError(error)}`
+        );
+      }
+    }
+    if (plans.length > 0) {
+      log.info(`搜狐批量日线预取完成: ${plans.length} 批，缓存 ${runDailyBarCache.size} 只`);
+    }
+  };
+
   /** 拉取某证券原始日线（复权因子由本地推导，不再按复权类型发请求） */
   const fetchBars = async (
     security: MarketSecurityRow,
     startDate: string,
     endDate: string
   ): Promise<DailyBarRow[]> => {
+    const symbol = sdkSymbol(security.code, security.exchange);
+    const cached = readMode() === 'incremental' ? runDailyBarCache.get(symbol) : undefined;
+    if (cached) {
+      return cached.filter(bar => bar.tradeDate >= startDate && bar.tradeDate <= endDate);
+    }
+
     const items = await limited(() =>
-      deps.sdk.getHistoryKline(sdkSymbol(security.code, security.exchange), {
+      deps.sdk.getHistoryKline(symbol, {
         period: 'daily',
         adjust: '',
         startDate: isoToYmd(startDate),
@@ -1136,7 +1222,10 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     const concurrency = clampConcurrency(readMetaNumber(META_CONCURRENCY, deps.concurrency));
     const rps = clampRequestsPerSecond(readMetaNumber(META_RPS, deps.requestsPerSecond));
     const intervalMs = intervalMsForRps(rps);
-    limiter = createPacedRateLimiter({ intervalMs, now, sleep });
+    // 批量预取可能已提前创建限速器；复用它，避免预取与调度各用一套节奏
+    if (!limiter) {
+      limiter = createPacedRateLimiter({ intervalMs, now, sleep });
+    }
     log.info(`行情库同步启动: 并发 ${concurrency}，速率 ${rps} req/s（最小间隔 ${intervalMs}ms）`);
 
     try {
@@ -1341,6 +1430,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       }
 
       try {
+        runDailyBarCache.clear();
         if (countDailyTasks(db) === 0) {
           setControl('running', 'full');
           const result = await bootstrapFullBackfill();
@@ -1357,6 +1447,13 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           const inserted = ensureDailyTasksForAllSecurities();
           if (inserted > 0) {
             log.info(`补充新增证券的日线任务: ${inserted} 个`);
+          }
+          // 中断的增量续跑：与 incremental() 一样先批量预取，避免退化为逐股请求
+          if (readMode() === 'incremental') {
+            const latest = getLatestTradeDate();
+            if (latest) {
+              await prefetchIncrementalBars(latest, getIncrementalSummary(latest));
+            }
           }
         }
         startScheduler();
@@ -1385,6 +1482,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       }
 
       try {
+        runDailyBarCache.clear();
         const latest = getLatestTradeDate();
         if (!latest) {
           return { success: false, error: '交易日历为空，请先执行全量回填' };
@@ -1419,6 +1517,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         if (taskKeys.length === 0) {
           return { success: true };
         }
+        await prefetchIncrementalBars(latest, summary);
         setTasksPending(db, taskKeys, nowSec());
         summaryCache = null;
         setControl('running', 'incremental');

@@ -197,7 +197,7 @@ describe('同步状态接入停牌覆盖', () => {
     expect(status.suspensionDataState).toBe('stale');
   });
 
-  it('复牌后任务重新进入待补', () => {
+  it('复牌后任务重新进入待补，最早缺失取复牌日', () => {
     seed('2026-11-09');
     service = createMarketSyncService({
       db,
@@ -209,7 +209,8 @@ describe('同步状态接入停牌覆盖', () => {
     });
 
     const status = service.getStatus();
-    expect(status.earliestMissingDate).toBe('2026-11-10');
+    // 停牌区间 [2026-11-10, 2026-11-24)，复牌日 11-24 仍是真实缺口，但停牌日 11-10 不计入
+    expect(status.earliestMissingDate).toBe('2026-11-24');
     expect(status.incrementalTaskCount).toBe(1);
     expect(status.suspensionCoveredTaskCount).toBe(0);
   });

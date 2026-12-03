@@ -46,8 +46,8 @@ import {
   marketLevelTasks,
   nextScheduledRetryAt,
   purgeLegacyDailyTasks,
-  readAdjustFactors,
   readDailyRaw,
+  readLatestAdjustFactor,
   rebuildDerivedPeriods,
   replaceAdjustFactors,
   resetFailedTasks,
@@ -96,6 +96,7 @@ import {
   buildSohuBatchPlans,
   ymdToIso,
   type RateLimiter,
+  type SohuBatchTaskInput,
 } from './marketSyncPolicy';
 import {
   CALENDAR_SOURCE,
@@ -106,12 +107,7 @@ import {
 } from './marketUniverseService';
 import { createMarketSdkClient, toSdkCode, type MarketKlineItem, type MarketSdkLike } from './marketSdkClient';
 import { createSohuKlineClient } from './sohuKlineClient';
-import {
-  deriveSohuFactors,
-  hasUsableFactors,
-  mergeSohuFactors,
-  type SohuFactorSet,
-} from './sohuAdjustment';
+import { deriveSohuFactors, type SohuFactorSet } from './sohuAdjustment';
 import {
   createMarketSuspensionService,
   createUnavailableSuspensionService,
@@ -704,12 +700,13 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       return;
     }
 
-    const tasks: Array<{ stockCode: string; firstMissingDate: string }> = [];
+    const tasks: SohuBatchTaskInput[] = [];
     for (const taskKey of summary.realGapTaskKeys) {
       const stockCode = taskKey.split(':')[0];
       const firstMissingDate = summary.gapStartByTaskKey[taskKey];
+      const anchorDate = summary.anchorByTaskKey[taskKey];
       if (stockCode && firstMissingDate) {
-        tasks.push({ stockCode, firstMissingDate });
+        tasks.push({ stockCode, firstMissingDate, anchorDate: anchorDate ?? '' });
       }
     }
 
@@ -905,57 +902,32 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     writeFactorRows(stockCode, rows, invalid, true);
   };
 
-  /** 取因子表中日期最大的因子值（无事件时新区间沿用该值） */
-  const lastStoredFactor = (factors: ReadonlyMap<string, number>): number | null => {
-    let baseDate = '';
-    let value: number | null = null;
-    factors.forEach((factor, date) => {
-      if (date >= baseDate) {
-        baseDate = date;
-        value = factor;
-      }
-    });
-    return value;
-  };
-
   /**
    * 增量任务的因子维护
    *
    * - 库内无可用因子：退化为库内全量重算（不额外请求）
    * - 区间含除权除息（含区间首日）：按库内原始日线重算全历史因子，替代补拉全历史 qfq
    * - 否则复权因子在相邻事件之间恒定，新区间沿用库内最近的因子值，只追加新区间行
+   *
+   * 无事件路径只读取最近因子值，不构造该证券全历史因子 Map。
    */
   const refreshIncrementFactors = (
     stockCode: string,
     bars: readonly DailyBarRow[],
     newDates: readonly string[]
   ): void => {
-    const stored: SohuFactorSet = {
-      qfq: readAdjustFactors(db, stockCode, 'qfq'),
-      hfq: readAdjustFactors(db, stockCode, 'hfq'),
-    };
-    if (!hasUsableFactors(stored)) {
-      rebuildFactorsFromRaw(stockCode);
-      return;
-    }
-
-    // 事件判定：区间前一日与区间内各点的 hfq 因子跳变（区间首日的事件也能被识别）
-    const items = toKlineItems(bars);
-    const merged = mergeSohuFactors(stored, items);
-    const points: HfqFactorPoint[] = items.map(item => ({
-      tradeDate: item.date,
-      rawClose: typeof item.close === 'number' ? item.close : Number.NaN,
-      hfqFactor: merged.hfq.get(item.date) ?? Number.NaN,
-    }));
-    if (detectCorporateAction(points)) {
-      log.info(`检测到除权除息，按库内原始日线重算全历史因子: ${stockCode}`);
-      rebuildFactorsFromRaw(stockCode);
-      return;
-    }
-
-    const qfqBase = lastStoredFactor(stored.qfq);
-    const hfqBase = lastStoredFactor(stored.hfq);
+    const qfqBase = readLatestAdjustFactor(db, stockCode, 'qfq');
+    const hfqBase = readLatestAdjustFactor(db, stockCode, 'hfq');
     if (qfqBase === null || hfqBase === null) {
+      rebuildFactorsFromRaw(stockCode);
+      return;
+    }
+
+    // bars 已包含增量起点前一交易日，可直接识别区间首日除权除息。
+    const items = toKlineItems(bars);
+    const derived = deriveSohuFactors(items);
+    if (derived.eventFactors.size > 0) {
+      log.info(`检测到除权除息，按库内原始日线重算全历史因子: ${stockCode}`);
       rebuildFactorsFromRaw(stockCode);
       return;
     }
@@ -1067,8 +1039,12 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         return task.lastSuccessDate;
       }
       startDate = next;
-      // 请求起点前移一个交易日（仍是同一次请求），用于识别区间首日是否除权除息
-      requestStartDate = previousTradingDay(calendar, startDate) ?? startDate;
+      // 请求下界取最后有行情的交易日作为锚点；不能简单前移一个交易日，
+      // 因为停牌会让“前一交易日”没有 bar，导致区间首日除权除息无法识别
+      requestStartDate =
+        task.lastSuccessDate < startDate
+          ? task.lastSuccessDate
+          : previousTradingDay(calendar, startDate) ?? startDate;
       incremental = true;
     }
 
@@ -1359,12 +1335,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         incrementalTaskCount = summary.behindCount;
         suspensionCoveredTaskCount = summary.suspensionCoveredTaskCount;
         suspensionCoveredEarliestDate = summary.suspensionCoveredEarliestDate;
-        if (summary.earliestLastSuccess) {
-          const next = nextTradingDay(calendar, summary.earliestLastSuccess);
-          if (next && next <= latest) {
-            earliestMissingDate = next;
-          }
-        }
+        earliestMissingDate = summary.earliestGapStart;
       }
       const suspensionStatus = latest
         ? suspension.getStatus(latest)

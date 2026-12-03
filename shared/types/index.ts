@@ -1143,7 +1143,10 @@ export interface MarketSyncStatus {
   running: number;
   success: number;
   failed: number;
-  /** 所有真实待补任务起点的最小值（YYYY-MM-DD），不含停牌覆盖任务 */
+  /**
+   * 真实待补任务的有效缺失首日最小值（YYYY-MM-DD）。
+   * 跳过已确认停牌覆盖的交易日，不含停牌覆盖任务。
+   */
   earliestMissingDate: string | null;
   /** 最新交易日（YYYY-MM-DD） */
   latestTradeDate: string | null;

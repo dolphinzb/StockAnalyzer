@@ -865,6 +865,21 @@ export function countAdjustFactors(db: MarketDatabase, stockCode: string): numbe
   );
 }
 
+/** 读取某股票某复权类型的最近一个因子值（无记录返回 null） */
+export function readLatestAdjustFactor(
+  db: MarketDatabase,
+  stockCode: string,
+  adjust: 'qfq' | 'hfq'
+): number | null {
+  const column = adjust === 'qfq' ? 'qfq_factor' : 'hfq_factor';
+  const value = queryMarketValue<number | null>(
+    `SELECT ${column} FROM adjust_factors WHERE stock_code = ? ORDER BY trade_date DESC LIMIT 1`,
+    [stockCode],
+    db
+  );
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 /**
  * 读取某股票某复权类型的逐日因子
  * @param adjust 'qfq' | 'hfq'
@@ -1402,16 +1417,21 @@ export interface MarketIncrementalSummary {
   missingLastSuccess: number;
   /** 真实待补任务数（不含停牌覆盖任务） */
   behindCount: number;
-  /** 真实待补任务中最小的 last_success_date */
-  earliestLastSuccess: string | null;
+  /**
+   * 真实待补任务中最小的有效缺失首日（跳过已确认停牌覆盖的交易日）。
+   * 用于页面“真实最早缺失日期”，不是断点起点。
+   */
+  earliestGapStart: string | null;
   /** 因缺失尾部被已确认停牌覆盖而排除的任务数 */
   suspensionCoveredTaskCount: number;
   /** 停牌覆盖任务中最早的缺失首日 */
   suspensionCoveredEarliestDate: string | null;
   /** 真实待补任务键 */
   realGapTaskKeys: string[];
-  /** 真实待补任务的缺失首日，按任务键索引，供批量预取计算起点 */
+  /** 真实待补任务的缺失首日（断点起点，含停牌日），供批量预取计算写入范围 */
   gapStartByTaskKey: Record<string, string>;
+  /** 真实待补任务的 last_success_date，按任务键索引，供批量预取作为请求锚点 */
+  anchorByTaskKey: Record<string, string>;
   /** 停牌覆盖任务键 */
   suspensionCoveredTaskKeys: string[];
 }
@@ -1479,8 +1499,9 @@ export function summarizeIncrementalTasks(
 
   const realGapTaskKeys: string[] = [];
   const gapStartByTaskKey: Record<string, string> = {};
+  const anchorByTaskKey: Record<string, string> = {};
   const suspensionCoveredTaskKeys: string[] = [];
-  let earliestLastSuccess: string | null = null;
+  let earliestGapStart: string | null = null;
   let suspensionCoveredEarliestDate: string | null = null;
 
   for (const item of classified) {
@@ -1500,11 +1521,14 @@ export function summarizeIncrementalTasks(
 
     realGapTaskKeys.push(item.taskKey);
     gapStartByTaskKey[item.taskKey] = item.firstMissingDate;
+    if (item.lastSuccessDate !== null) {
+      anchorByTaskKey[item.taskKey] = item.lastSuccessDate;
+    }
     if (
-      item.lastSuccessDate !== null &&
-      (earliestLastSuccess === null || item.lastSuccessDate < earliestLastSuccess)
+      item.effectiveFirstMissingDate !== null &&
+      (earliestGapStart === null || item.effectiveFirstMissingDate < earliestGapStart)
     ) {
-      earliestLastSuccess = item.lastSuccessDate;
+      earliestGapStart = item.effectiveFirstMissingDate;
     }
   }
 
@@ -1512,11 +1536,12 @@ export function summarizeIncrementalTasks(
     activeTaskCount,
     missingLastSuccess,
     behindCount: realGapTaskKeys.length,
-    earliestLastSuccess,
+    earliestGapStart,
     suspensionCoveredTaskCount: suspensionCoveredTaskKeys.length,
     suspensionCoveredEarliestDate,
     realGapTaskKeys,
     gapStartByTaskKey,
+    anchorByTaskKey,
     suspensionCoveredTaskKeys,
   };
 }

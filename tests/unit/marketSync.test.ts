@@ -70,6 +70,7 @@ import {
 import type { MarketKlineItem, MarketSdkLike } from '../../electron/services/marketSdkClient';
 import type { MarketSuspensionService } from '../../electron/services/marketSuspensionService';
 import type { MarketHttpFetch } from '../../electron/services/marketUniverseService';
+import * as marketRepositoryModule from '../../electron/services/marketRepository';
 
 /** 固定日历 */
 const CALENDAR = ['2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-23', '2026-11-24'];
@@ -637,6 +638,23 @@ describe('同步策略原语', () => {
     }
   });
 
+  it('工作池每完成一个任务后让出事件循环', async () => {
+    let issued = 0;
+    let yielded = 0;
+    const total = 7;
+
+    await runWorkerPool<number>({
+      concurrency: 3,
+      claim: () => (issued < total ? issued++ : null),
+      run: async () => undefined,
+      yieldToEventLoop: async () => {
+        yielded += 1;
+      },
+    });
+
+    expect(yielded).toBe(total);
+  });
+
   it('1 秒滑动窗口：快速响应场景下任意 1 秒窗口不超过 3 次请求', async () => {
     let fakeClock = 0;
     const limiter = createSlidingWindowRateLimiter({
@@ -752,6 +770,7 @@ describe('同步策略原语', () => {
     const tasks = Array.from({ length: 51 }, (_, index) => ({
       stockCode: String(index + 1).padStart(6, '0'),
       firstMissingDate: '2026-11-18',
+      anchorDate: '2026-11-17',
     }));
 
     const plans = buildSohuBatchPlans(tasks, CALENDAR, '2026-11-24', 50);
@@ -765,13 +784,61 @@ describe('同步策略原语', () => {
   it('批量计划对不同缺失日按各自请求起点分开', () => {
     const plans = buildSohuBatchPlans(
       [
-        { stockCode: '600519', firstMissingDate: '2026-11-18' },
-        { stockCode: '000001', firstMissingDate: '2026-11-21' },
+        { stockCode: '600519', firstMissingDate: '2026-11-18', anchorDate: '2026-11-17' },
+        { stockCode: '000001', firstMissingDate: '2026-11-21', anchorDate: '2026-11-20' },
       ],
       CALENDAR,
       '2026-11-24'
     );
     expect(plans.map(plan => plan.requestStartDate)).toEqual(['2026-11-17', '2026-11-20']);
+  });
+
+  it('批量计划优先使用显式锚点，非法锚点回退前移一日', () => {
+    const plans = buildSohuBatchPlans(
+      [
+        // 锚点不是紧邻前一交易日：显式锚点优先，避免靠前移推导
+        { stockCode: '000698', firstMissingDate: '2026-11-20', anchorDate: '2026-11-17' },
+        // 锚点晚于起点：非法，回退到前一交易日
+        { stockCode: '600519', firstMissingDate: '2026-11-20', anchorDate: '2026-11-23' },
+        // 锚点缺失：回退到前一交易日，与 600519 同桶
+        { stockCode: '000001', firstMissingDate: '2026-11-20', anchorDate: '' },
+      ],
+      CALENDAR,
+      '2026-11-24'
+    );
+
+    expect(plans).toHaveLength(2);
+    expect(plans.map(plan => plan.requestStartDate)).toEqual(['2026-11-17', '2026-11-19']);
+    expect(plans[1].stockCodes).toEqual(['000001', '600519']);
+  });
+
+  it('复牌日等于最新交易日时最早缺失日期取复牌日', () => {
+    seedIncrementalDb({ '600519': '2026-12-01' });
+    upsertSuspensionEvents(
+      db,
+      [
+        {
+          code: '600519',
+          suspendDate: '2026-12-02',
+          expectedResumeDate: '2026-12-03',
+          actualResumeDate: '2026-12-03',
+          reason: '测试停牌',
+          sourceUpdatedAt: null,
+        },
+      ],
+      'test',
+      1
+    );
+
+    const summary = summarizeIncrementalTasks(db, '2026-12-03', {
+      calendar: ['2026-12-01', '2026-12-02', '2026-12-03'],
+      suspensionDataState: 'ok',
+    });
+    const key = buildTaskKey('600519', 'raw_daily');
+    expect(summary.behindCount).toBe(1);
+    expect(summary.gapStartByTaskKey[key]).toBe('2026-12-02');
+    expect(summary.earliestGapStart).toBe('2026-12-03');
+    expect(summary.anchorByTaskKey[key]).toBe('2026-12-01');
   });
 
   it('停牌覆盖任务不进入批量起点映射，数据不可用时恢复为真实缺口', () => {
@@ -1146,6 +1213,34 @@ describe('手动增量补跑', () => {
     // 无事件：新区间沿用库内最近的因子值
     expect(qfq.get('2026-11-24')).toBeCloseTo(0.5, 2);
     expect(readAdjustFactors(db, '600519', 'hfq').get('2026-11-24')).toBeCloseTo(2, 2);
+  });
+
+  it('无除权事件时增量刷新不读取全历史因子', async () => {
+    seedFactorIncrementalDb();
+    const fake = makeRawSdk({ rawCloses: { ...SEED_RAW_CLOSES, ...NEW_RAW_CLOSES } });
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
+
+    const readAllSpy = vi.spyOn(marketRepositoryModule, 'readAdjustFactors');
+    expect((await service.incremental()).success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+    expect(readAllSpy).not.toHaveBeenCalled();
+    readAllSpy.mockRestore();
+
+    expect(readAdjustFactors(db, '600519', 'qfq').size).toBe(6);
+  });
+
+  it('库内无因子时增量刷新走全量重算', async () => {
+    seedFactorIncrementalDb();
+    const fake = makeRawSdk({ rawCloses: { ...SEED_RAW_CLOSES, ...NEW_RAW_CLOSES } });
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
+    executeMarket('DELETE FROM adjust_factors', [], db);
+
+    expect((await service.incremental()).success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    const qfq = readAdjustFactors(db, '600519', 'qfq');
+    expect(qfq.size).toBe(6);
+    expect(qfq.get('2026-11-24')).toBeCloseTo(1, 3);
   });
 
   it('已追平最新交易日时不生成任务', async () => {

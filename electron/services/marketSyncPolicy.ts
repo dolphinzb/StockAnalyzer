@@ -335,6 +335,11 @@ export interface SohuBatchTaskInput {
   stockCode: string;
   /** 该证券的写入起点，即 last_success_date 的下一个交易日 */
   firstMissingDate: string;
+  /**
+   * 请求锚点，即 last_success_date（最后有行情的交易日）。
+   * 必须早于 firstMissingDate；缺失或非法时回退到 firstMissingDate 的上一交易日。
+   */
+  anchorDate: string;
 }
 
 /** 一批搜狐日线请求计划；日期均为 YYYY-MM-DD */
@@ -363,7 +368,12 @@ export function buildSohuBatchPlans(
     if (!task.stockCode || !task.firstMissingDate || task.firstMissingDate > endDate) {
       continue;
     }
-    const requestStartDate = previousTradingDay(calendar, task.firstMissingDate) ?? task.firstMissingDate;
+    // 锚点必须是“最后有行情的交易日”，不能用 firstMissingDate 前移推导：
+    // 停牌会导致前移日没有 bar，除权除息将无法识别。
+    const requestStartDate =
+      task.anchorDate && task.anchorDate < task.firstMissingDate
+        ? task.anchorDate
+        : previousTradingDay(calendar, task.firstMissingDate) ?? task.firstMissingDate;
     const bucket = buckets.get(requestStartDate) ?? [];
     bucket.push(task.stockCode);
     buckets.set(requestStartDate, bucket);
@@ -420,6 +430,16 @@ export interface WorkerPoolOptions<T> {
   run: (task: T) => Promise<void>;
   /** 是否继续领取（默认一直领取到 claim 返回 null） */
   shouldContinue?: () => boolean;
+  /**
+   * 每完成一个任务后让出事件循环。
+   * 默认使用 setImmediate，保证 IPC 与窗口消息在连续任务之间仍能被处理。
+   */
+  yieldToEventLoop?: () => Promise<void>;
+}
+
+/** 默认让出点：setImmediate 在 check 阶段执行，能让 I/O 回调先得到处理 */
+function defaultYieldToEventLoop(): Promise<void> {
+  return new Promise<void>(resolve => setImmediate(resolve));
 }
 
 /**
@@ -429,6 +449,7 @@ export interface WorkerPoolOptions<T> {
 export async function runWorkerPool<T>(options: WorkerPoolOptions<T>): Promise<void> {
   const concurrency = Math.max(1, Math.floor(options.concurrency));
   const shouldContinue = options.shouldContinue ?? (() => true);
+  const yieldToEventLoop = options.yieldToEventLoop ?? defaultYieldToEventLoop;
 
   const worker = async (): Promise<void> => {
     while (shouldContinue()) {
@@ -441,6 +462,7 @@ export async function runWorkerPool<T>(options: WorkerPoolOptions<T>): Promise<v
       } catch {
         // 单任务异常不得中断整个池；具体错误由 run 内部记录到任务状态
       }
+      await yieldToEventLoop();
     }
   };
 

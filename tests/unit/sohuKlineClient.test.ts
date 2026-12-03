@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildSohuHistoryUrl,
+  buildSohuHistoryUrls,
   createSohuKlineClient,
   decodeSohuResponseBody,
   parseSohuHistory,
+  parseSohuHistoryBatch,
   previousYmd,
   toSohuCode,
 } from '../../electron/services/sohuKlineClient';
@@ -127,5 +129,59 @@ describe('搜狐 K 线客户端', () => {
       })
     ).rejects.toThrow('SOHU_UNSUPPORTED_ADJUST');
     expect(fetchBytes).not.toHaveBeenCalled();
+  });
+
+  it('构造多 code 的批量 URL', () => {
+    const url = buildSohuHistoryUrls(['cn_600519', 'cn_000001'], '20250102', '20250103');
+    expect(url).toContain('code=cn_600519%2Ccn_000001');
+    expect(url).toContain('period=d');
+    expect(url).toContain('rt=json');
+  });
+
+  it('批量解析按 code 分组，不合并不同证券的 hq', () => {
+    const payload = [
+      ...AMPLE_RESPONSE,
+      {
+        status: 0,
+        code: 'cn_000001',
+        hq: [['2025-01-02', '11', '11', '0', '0%', '11', '11', '100', '100', '1%']],
+      },
+    ];
+    const parsed = parseSohuHistoryBatch(JSON.stringify(payload));
+    expect(parsed.size).toBe(2);
+    expect(parsed.get('cn_600519')).toHaveLength(2);
+    expect(parsed.get('cn_000001')).toHaveLength(1);
+    expect(parsed.get('cn_000001')?.[0].close).toBe(11);
+  });
+
+  it('空对象响应与 non-existent 条目视为无数据', () => {
+    expect(parseSohuHistoryBatch('{}').size).toBe(0);
+    const parsed = parseSohuHistoryBatch(
+      JSON.stringify([{ status: 2, msg: 'cn_000003 non-existent', code: 'cn_000003' }])
+    );
+    expect(parsed.size).toBe(0);
+  });
+
+  it('批量解析遇到其它异常状态抛错', () => {
+    expect(() =>
+      parseSohuHistoryBatch(JSON.stringify([{ status: 1, code: 'cn_600519', hq: [] }]))
+    ).toThrow('搜狐返回异常状态');
+  });
+
+  it('批量接口一次请求返回按证券映射的结果，缺失 code 返回空数组', async () => {
+    const fetchBytes = vi.fn(async () => responseBytes(AMPLE_RESPONSE));
+    const client = createSohuKlineClient({ fetchBytes });
+
+    const result = await client.getHistoryKlines(['sh600519', 'sz000001'], {
+      period: 'daily',
+      adjust: '',
+      startDate: '20250102',
+      endDate: '20250103',
+    });
+
+    expect(fetchBytes).toHaveBeenCalledTimes(1);
+    expect(String(fetchBytes.mock.calls[0][0])).toContain('code=cn_600519%2Ccn_000001');
+    expect(result.get('sh600519')).toHaveLength(2);
+    expect(result.get('sz000001')).toEqual([]);
   });
 });

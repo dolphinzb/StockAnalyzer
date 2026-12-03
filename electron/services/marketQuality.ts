@@ -146,6 +146,31 @@ export function detectGap(
   return issues;
 }
 
+/** 缺口原因：搜狐未返回，本地交易日历与日期探针都显示该日应存在 */
+export const GAP_REASON_SOURCE_MISSING = '数据源缺失：本地交易日历有该交易日，搜狐未返回';
+/** 缺口原因：搜狐与日期探针都没有该交易日 */
+export const GAP_REASON_BOTH_MISSING = '两源均无：搜狐与日期探针均无该交易日';
+
+/**
+ * 按原因批量构造缺口记录
+ * @param dates 缺失交易日（升序）
+ */
+export function buildGapIssues(
+  stockCode: string,
+  dates: readonly string[],
+  reason: string,
+  limit = GAP_ISSUE_LIMIT
+): MarketQualityIssue[] {
+  const issues: MarketQualityIssue[] = [];
+  for (const tradeDate of dates) {
+    issues.push({ stockCode, tradeDate, issueType: 'gap', detail: reason });
+    if (issues.length >= limit) {
+      break;
+    }
+  }
+  return issues;
+}
+
 /**
  * 长期未更新：区间终点远晚于最后一根日线
  * @param thresholdDays 允许的滞后天数（默认 30 天）

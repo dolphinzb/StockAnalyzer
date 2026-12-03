@@ -190,7 +190,7 @@ describe('停复牌刷新与当日状态', () => {
     expect(summary.suspensionCoveredTaskCount).toBe(1);
     expect(summary.suspensionCoveredEarliestDate).toBe('2026-11-10');
     expect(summary.behindCount).toBe(1);
-    expect(summary.earliestLastSuccess).toBe('2026-11-19');
+    expect(summary.earliestGapStart).toBe('2026-11-20');
   });
 
   it('真实响应中的已复牌记录按明确截止时间关闭区间，未来停牌不入表', async () => {

@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { reactive, ref, computed } from 'vue';
-import AppIcon from '../components/ui/AppIcon.vue';
-import { useToast } from '../composables/useToast';
-import { runGridSimulation } from '../composables/useGridSimulation';
+import AppIcon from '../../components/ui/AppIcon.vue';
+import { useToast } from '../../composables/useToast';
+import { runGridSimulation } from '../../composables/useGridSimulation';
 import type {
   GridSimulationInput,
   GridSimulationResult,
   GridSpacingType,
   KlineData
-} from '../types';
+} from '../../types';
 
 defineOptions({
-  name: 'GridSimulationView'
+  name: 'GridSimulationTab'
 });
 
 const { showToast } = useToast();
@@ -193,7 +193,7 @@ void totalAssetsSeries.value;
 </script>
 
 <template>
-  <div class="page grid-sim-view">
+  <div class="grid-sim-tab">
     <div class="card">
       <div class="card-header">
         <span>网格交易仿真参数</span>
@@ -393,7 +393,9 @@ void totalAssetsSeries.value;
 
 <style scoped lang="scss">
 // 页面骨架、卡片、按钮、表单控件均由全局基础类提供，此处只保留该页特有布局
-.grid-sim-view {
+.grid-sim-tab {
+  display: flex;
+  flex-direction: column;
   gap: var(--space-4);
   overflow: auto;
 }

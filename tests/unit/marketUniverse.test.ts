@@ -25,25 +25,34 @@ import {
   enrichMissingNames,
   fetchBseSecurities,
   fetchEastmoneyListingDate,
+  fetchSseFundSecurities,
   fetchSseSecurities,
+  fetchSzseFundSecurities,
   fetchSzseSecurities,
   inferExchange,
+  inferSecurityExchange,
   isAShareCode,
+  isSupportedSecurityCode,
   normalizeDate,
   parseBseRows,
   parseSdkCodes,
+  parseSseFundRows,
   parseSseRows,
+  parseSzseFundRows,
   parseSzseRows,
   stripHtml,
+  syncSecuritiesUniverse,
   syncTradingCalendar,
   type MarketHttpFetch,
   type ParsedSecurity,
   type UniverseDeps,
 } from '../../electron/services/marketUniverseService';
 import {
+  getSecurity,
   listTradingCalendar,
   mergeSecurityBatches,
   saveSecurities,
+  searchSecurities,
   type MarketSecurityBatch,
   type MarketSecurityRow,
 } from '../../electron/services/marketRepository';
@@ -77,6 +86,95 @@ describe('代码识别与 B 股排除', () => {
     expect(isAShareCode('510050')).toBe(false);
     expect(isAShareCode('159915')).toBe(false);
     expect(isAShareCode('60051')).toBe(false);
+  });
+});
+
+describe('场内基金代码识别', () => {
+  it('基金代码按号段映射交易所，且不属于 A 股', () => {
+    expect(inferSecurityExchange('588000')).toBe('SH');
+    expect(inferSecurityExchange('510050')).toBe('SH');
+    expect(inferSecurityExchange('501050')).toBe('SH');
+    expect(inferSecurityExchange('530000')).toBe('SH');
+    expect(inferSecurityExchange('551000')).toBe('SH');
+    expect(inferSecurityExchange('159915')).toBe('SZ');
+    expect(inferSecurityExchange('160105')).toBe('SZ');
+    expect(inferSecurityExchange('180101')).toBe('SZ');
+
+    // A 股语义保持不变
+    expect(inferExchange('588000')).toBeNull();
+    expect(isAShareCode('588000')).toBe(false);
+    expect(isSupportedSecurityCode('588000')).toBe(true);
+    expect(isSupportedSecurityCode('600519')).toBe(true);
+  });
+
+  it('B 股、可转债与非法代码仍被排除', () => {
+    expect(inferSecurityExchange('900901')).toBeNull();
+    expect(inferSecurityExchange('200011')).toBeNull();
+    expect(inferSecurityExchange('113001')).toBeNull();
+    expect(inferSecurityExchange('58800')).toBeNull();
+    expect(inferSecurityExchange('000001.SZ')).toBeNull();
+    expect(isSupportedSecurityCode('900901')).toBe(false);
+  });
+
+  it('SDK 代码列表中的基金以 sdk_active 入池', () => {
+    const rows = parseSdkCodes(['sh588000', 'sz159915', '600519', '900901']);
+    expect(rows.map(row => row.code)).toEqual(['588000', '159915', '600519']);
+    expect(rows.map(row => row.exchange)).toEqual(['SH', 'SZ', 'SH']);
+    expect(rows.every(row => row.codeSource === 'sdk_active')).toBe(true);
+  });
+});
+
+describe('基金名录字段映射', () => {
+  it('上交所：fundCode / fundAbbr / listingDate，来源复用 sse_name', () => {
+    const rows = parseSseFundRows([
+      {
+        fundCode: '588000',
+        fundAbbr: '科创50',
+        listingDate: '20201116',
+        secNameFull: '科创50ETF华夏',
+      },
+      // 新增 53/55 号段同样入池
+      { fundCode: '530000', fundAbbr: '上证180E', listingDate: '20250106' },
+      { fundCode: '551000', fundAbbr: '公司债', listingDate: '20220310' },
+      // 非基金代码（股票名录混入）被过滤
+      { fundCode: '600519', fundAbbr: '贵州茅台', listingDate: '20010827' },
+    ]);
+
+    expect(rows.map(row => row.code)).toEqual(['588000', '530000', '551000']);
+    expect(rows[0]).toEqual({
+      code: '588000',
+      exchange: 'SH',
+      name: '科创50',
+      listDate: '2020-11-16',
+      delistDate: null,
+      isActive: true,
+      codeSource: 'sse_name',
+    });
+    expect(rows[1]).toMatchObject({ code: '530000', exchange: 'SH', name: '上证180E' });
+    expect(rows[2]).toMatchObject({ code: '551000', exchange: 'SH', name: '公司债' });
+  });
+
+  it('深交所：剥离 HTML 的 sys_key / jjywjc，日期取 ssrq', () => {
+    const rows = parseSzseFundRows([
+      {
+        sys_key:
+          "<a href='http://www.szse.cn/lookup?code=159915' target='_blank'><u>159915</u></a>",
+        jjywjc: "<a href='javascript:void(0);'>创业板ETF</a>",
+        ssrq: '2011-09-20',
+      },
+      { sys_key: '158000', jjywjc: '港股金融', ssrq: '2026-08-26' },
+      { sys_key: '000001', jjywjc: '平安银行', ssrq: '1991-04-03' },
+    ]);
+
+    expect(rows.map(row => row.code)).toEqual(['159915', '158000']);
+    expect(rows[0]).toMatchObject({
+      code: '159915',
+      exchange: 'SZ',
+      name: '创业板ETF',
+      listDate: '2011-09-20',
+      isActive: true,
+      codeSource: 'szse_name',
+    });
   });
 });
 
@@ -317,6 +415,192 @@ describe('交易所名录抓取', () => {
   });
 });
 
+describe('基金名录抓取', () => {
+  function makeDeps(fetchText: MarketHttpFetch): UniverseDeps {
+    return {
+      fetchText,
+      sdk: {
+        getHistoryKline: async () => [],
+        getAShareCodeList: async () => [],
+        getTradingCalendar: async () => [],
+      },
+    };
+  }
+
+  /** 上交所基金名录响应：按 subClass 决定返回行 */
+  function sseFundPayload(rows: Array<Record<string, unknown>>, pageCount = 1): string {
+    return JSON.stringify({ result: [], pageHelp: { data: rows, pageCount, total: rows.length } });
+  }
+
+  it('上交所基金名录遍历全部分类并带 Referer', async () => {
+    const requests: Array<{ fundType: string | null; subClass: string | null; referer?: string }> = [];
+    const rows = await fetchSseFundSecurities(
+      makeDeps(async request => {
+        const params = new URL(request.url).searchParams;
+        const subClass = params.get('subClass');
+        requests.push({
+          fundType: params.get('fundType'),
+          subClass,
+          referer: request.headers?.Referer,
+        });
+        if (params.get('sqlId') !== 'FUND_LIST') {
+          return sseFundPayload([]);
+        }
+        if (subClass === '01') {
+          return sseFundPayload([
+            { fundCode: '510050', fundAbbr: '50ETF', listingDate: '20050223' },
+          ]);
+        }
+        if (subClass === '09') {
+          return sseFundPayload([
+            { fundCode: '588000', fundAbbr: '科创50', listingDate: '20201116' },
+          ]);
+        }
+        return sseFundPayload([]);
+      })
+    );
+
+    expect(rows.map(row => row.code)).toEqual(['510050', '588000']);
+    expect(rows.every(row => row.exchange === 'SH')).toBe(true);
+    expect(rows.every(row => row.codeSource === 'sse_name')).toBe(true);
+    expect(requests).toHaveLength(7);
+    expect(requests.every(item => item.fundType === '00')).toBe(true);
+    expect(requests.map(item => item.subClass)).toEqual([
+      '01',
+      '02',
+      '03',
+      '05',
+      '06',
+      '08',
+      '09',
+    ]);
+    expect(requests.every(item => item.referer === 'https://www.sse.com.cn/')).toBe(true);
+  });
+
+  it('上交所基金名录按 pageCount 继续翻页', async () => {
+    const pagesBySubClass = new Map<string, number[]>();
+    const rows = await fetchSseFundSecurities(
+      makeDeps(async request => {
+        const params = new URL(request.url).searchParams;
+        const subClass = params.get('subClass') ?? '';
+        const pageNo = Number(params.get('pageHelp.pageNo'));
+        pagesBySubClass.set(subClass, [...(pagesBySubClass.get(subClass) ?? []), pageNo]);
+        if (subClass !== '01') {
+          return sseFundPayload([]);
+        }
+        return pageNo === 1
+          ? sseFundPayload([{ fundCode: '510050', fundAbbr: '50ETF', listingDate: '20050223' }], 2)
+          : sseFundPayload([{ fundCode: '510300', fundAbbr: '300ETF', listingDate: '20120528' }], 2);
+      })
+    );
+
+    expect(pagesBySubClass.get('01')).toEqual([1, 2]);
+    expect(rows.map(row => row.code)).toEqual(['510050', '510300']);
+  });
+
+  it('上交所单个分类异常不影响其它分类', async () => {
+    const rows = await fetchSseFundSecurities(
+      makeDeps(async request => {
+        const subClass = new URL(request.url).searchParams.get('subClass');
+        if (subClass === '03') {
+          throw new Error('模拟分类接口不可用');
+        }
+        if (subClass === '09') {
+          return sseFundPayload([
+            { fundCode: '588000', fundAbbr: '科创50', listingDate: '20201116' },
+          ]);
+        }
+        return sseFundPayload([]);
+      })
+    );
+
+    expect(rows.map(row => row.code)).toEqual(['588000']);
+  });
+
+  it('深交所基金名录按 1956 分页读取并剥离 HTML', async () => {
+    const urls: string[] = [];
+    const rows = await fetchSzseFundSecurities(
+      makeDeps(async request => {
+        urls.push(request.url);
+        const pageNo = Number(new URL(request.url).searchParams.get('PAGENO'));
+        const data =
+          pageNo === 1
+            ? [
+                {
+                  sys_key: "<a href='#'><u>159915</u></a>",
+                  jjywjc: "<a href='#'>创业板ETF</a>",
+                  ssrq: '2011-09-20',
+                },
+              ]
+            : [{ sys_key: '158000', jjywjc: '港股金融', ssrq: '2026-08-26' }];
+        return JSON.stringify([{ metadata: { tabkey: 'tab1', pagecount: 2 }, data }]);
+      })
+    );
+
+    expect(urls).toHaveLength(2);
+    for (const url of urls) {
+      expect(new URL(url).searchParams.get('CATALOGID')).toBe('1956');
+      expect(new URL(url).searchParams.get('TABKEY')).toBe('tab1');
+    }
+    expect(rows.map(row => row.code)).toEqual(['159915', '158000']);
+    expect(rows[0]).toMatchObject({
+      name: '创业板ETF',
+      listDate: '2011-09-20',
+      exchange: 'SZ',
+      codeSource: 'szse_name',
+    });
+  });
+
+  it('退市范围同步不拉取基金名录', async () => {
+    const urls: string[] = [];
+    const deps: UniverseDeps = {
+      fetchText: async request => {
+        urls.push(request.url);
+        return '[]';
+      },
+      sdk: {
+        getHistoryKline: async () => [],
+        getAShareCodeList: async () => [],
+        getTradingCalendar: async () => [],
+      },
+    };
+
+    await syncSecuritiesUniverse(db, deps, 'delisted');
+
+    expect(urls.some(url => url.includes('FUND_LIST'))).toBe(false);
+    expect(urls.some(url => url.includes('CATALOGID=1956'))).toBe(false);
+  });
+
+  it('在市范围同步把基金按 sse_name 写入证券池并标记 FUND', async () => {
+    const deps: UniverseDeps = {
+      fetchText: async request => {
+        const params = new URL(request.url).searchParams;
+        if (params.get('sqlId') === 'FUND_LIST' && params.get('subClass') === '09') {
+          return sseFundPayload([
+            { fundCode: '588000', fundAbbr: '科创50', listingDate: '20201116' },
+          ]);
+        }
+        return '[]';
+      },
+      sdk: {
+        getHistoryKline: async () => [],
+        getAShareCodeList: async () => [],
+        getTradingCalendar: async () => [],
+      },
+    };
+
+    await syncSecuritiesUniverse(db, deps, 'active');
+
+    expect(getSecurity(db, '588000')).toMatchObject({
+      exchange: 'SH',
+      name: '科创50',
+      type: 'FUND',
+      listDate: '2020-11-16',
+      codeSource: 'sse_name',
+    });
+  });
+});
+
 describe('证券池合并优先级', () => {
   const empty = new Map<string, MarketSecurityRow>();
 
@@ -359,6 +643,7 @@ describe('证券池合并优先级', () => {
           code: '600001',
           exchange: 'SH',
           name: '邯郸钢铁',
+          type: 'STOCK',
           listDate: '1998-01-22',
           delistDate: '2009-12-29',
           isActive: false,
@@ -416,6 +701,79 @@ describe('证券池合并优先级', () => {
     const rows = queryMarketRows("SELECT code, is_active FROM securities WHERE exchange = 'SH'", [], db);
     expect(rows).toHaveLength(1);
     expect(Number(rows[0][1])).toBe(1);
+  });
+
+  it('证券类型由代码推导：基金写 FUND、股票写 STOCK', () => {
+    saveSecurities(
+      db,
+      [
+        {
+          code: '588000',
+          exchange: 'SH',
+          name: '科创50ETF华夏',
+          listDate: '2020-11-16',
+          delistDate: null,
+          isActive: true,
+          codeSource: 'sse_name',
+          fetchedAt: 500,
+        },
+        {
+          code: '600519',
+          exchange: 'SH',
+          name: '贵州茅台',
+          listDate: '2001-08-27',
+          delistDate: null,
+          isActive: true,
+          codeSource: 'sse_name',
+          fetchedAt: 500,
+        },
+      ],
+      500
+    );
+
+    expect(getSecurity(db, '588000')?.type).toBe('FUND');
+    expect(getSecurity(db, '600519')?.type).toBe('STOCK');
+  });
+
+  it('重复同步不会把基金改写为 STOCK', () => {
+    saveSecurities(
+      db,
+      [
+        {
+          code: '159915',
+          exchange: 'SZ',
+          name: '创业板ETF',
+          listDate: '2011-09-20',
+          delistDate: null,
+          isActive: true,
+          codeSource: 'szse_name',
+          fetchedAt: 600,
+        },
+      ],
+      600
+    );
+    expect(getSecurity(db, '159915')?.type).toBe('FUND');
+
+    // 低优先级来源（sdk_active）再次同步同一只基金
+    saveSecurities(
+      db,
+      [
+        {
+          code: '159915',
+          exchange: 'SZ',
+          name: '159915',
+          listDate: null,
+          delistDate: null,
+          isActive: true,
+          codeSource: 'sdk_active',
+          fetchedAt: 700,
+        },
+      ],
+      700
+    );
+
+    expect(getSecurity(db, '159915')?.type).toBe('FUND');
+    expect(searchSecurities(db, { keyword: '159915' }).items[0].type).toBe('FUND');
   });
 });
 

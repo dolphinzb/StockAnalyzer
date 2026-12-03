@@ -35,6 +35,16 @@ export interface MarketSdkLike {
       endDate?: string;
     }
   ): Promise<MarketKlineItem[]>;
+  /** 可选的批量原始日线能力；不支持时调用方回退到逐股 getHistoryKline */
+  getHistoryKlines?(
+    symbols: readonly string[],
+    options: {
+      period: 'daily';
+      adjust: '';
+      startDate?: string;
+      endDate?: string;
+    }
+  ): Promise<Map<string, MarketKlineItem[]>>;
   getAShareCodeList(options?: { simple?: boolean }): Promise<string[]>;
   getTradingCalendar(): Promise<string[]>;
   getAllQuotesByCodes?(codes: string[]): Promise<Array<{ code: string; name: string }>>;
@@ -124,7 +134,8 @@ export interface MarketSdkClientOptions {
   /** 元数据请求继续沿用 stock-sdk 的内部限流 */
   requestsPerSecond?: number;
   /** 注入 K 线实现；默认使用搜狐客户端 */
-  klineClient?: Pick<MarketSdkLike, 'getHistoryKline'>;
+  klineClient?: Pick<MarketSdkLike, 'getHistoryKline'> &
+    Partial<Pick<MarketSdkLike, 'getHistoryKlines'>>;
 }
 
 /**
@@ -143,6 +154,9 @@ export function createMarketSdkClient(options: MarketSdkClientOptions = {}): Mar
       }~${itemOptions.endDate ?? ''}`;
       return withSdkContext(label, () => klineClient.getHistoryKline(symbol, itemOptions));
     },
+    getHistoryKlines: klineClient.getHistoryKlines
+      ? (symbols, options) => klineClient.getHistoryKlines!(symbols, options)
+      : undefined,
     getAShareCodeList(options) {
       return metadataClient.getAShareCodeList(options);
     },

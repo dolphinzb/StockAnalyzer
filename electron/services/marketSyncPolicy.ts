@@ -41,6 +41,11 @@ export const RATE_WINDOW_MS = 1000;
 /** 默认最小请求间隔：333ms，对应 3 req/s */
 export const DEFAULT_REQUEST_INTERVAL_MS = 333;
 
+/** 搜狐批量预取：每批最多证券数（实测 50 只/批稳定返回） */
+export const SOHU_BATCH_SIZE = 50;
+/** 搜狐批量预取代码级开关；关闭后增量更新回退为逐股请求 */
+export const SOHU_BATCH_ENABLED = true;
+
 /**
  * 并发数归一化：非法值回落默认值，超过上限收敛到上限
  */
@@ -325,6 +330,72 @@ export function previousTradingDay(calendar: readonly string[], date: string): s
   return previous;
 }
 
+/** 搜狐批量预取的单个任务输入 */
+export interface SohuBatchTaskInput {
+  stockCode: string;
+  /** 该证券的写入起点，即 last_success_date 的下一个交易日 */
+  firstMissingDate: string;
+  /**
+   * 请求锚点，即 last_success_date（最后有行情的交易日）。
+   * 必须早于 firstMissingDate；缺失或非法时回退到 firstMissingDate 的上一交易日。
+   */
+  anchorDate: string;
+}
+
+/** 一批搜狐日线请求计划；日期均为 YYYY-MM-DD */
+export interface SohuBatchPlan {
+  requestStartDate: string;
+  endDate: string;
+  stockCodes: string[];
+}
+
+/**
+ * 按请求起点分桶生成搜狐批量计划。
+ *
+ * 请求起点为 `firstMissingDate` 的上一交易日（与逐股增量一致），
+ * 用于识别区间首日是否除权除息。同一请求起点下按批量上限拆批。
+ */
+export function buildSohuBatchPlans(
+  tasks: readonly SohuBatchTaskInput[],
+  calendar: readonly string[],
+  endDate: string,
+  batchSize: number = SOHU_BATCH_SIZE
+): SohuBatchPlan[] {
+  const size = Number.isFinite(batchSize) && batchSize > 0 ? Math.floor(batchSize) : SOHU_BATCH_SIZE;
+  const buckets = new Map<string, string[]>();
+
+  for (const task of tasks) {
+    if (!task.stockCode || !task.firstMissingDate || task.firstMissingDate > endDate) {
+      continue;
+    }
+    // 锚点必须是“最后有行情的交易日”，不能用 firstMissingDate 前移推导：
+    // 停牌会导致前移日没有 bar，除权除息将无法识别。
+    const requestStartDate =
+      task.anchorDate && task.anchorDate < task.firstMissingDate
+        ? task.anchorDate
+        : previousTradingDay(calendar, task.firstMissingDate) ?? task.firstMissingDate;
+    const bucket = buckets.get(requestStartDate) ?? [];
+    bucket.push(task.stockCode);
+    buckets.set(requestStartDate, bucket);
+  }
+
+  const plans: SohuBatchPlan[] = [];
+  const sortedBuckets = Array.from(buckets.entries()).sort((left, right) =>
+    left[0].localeCompare(right[0])
+  );
+  for (const [requestStartDate, codes] of sortedBuckets) {
+    const sortedCodes = Array.from(new Set(codes)).sort();
+    for (let index = 0; index < sortedCodes.length; index += size) {
+      plans.push({
+        requestStartDate,
+        endDate,
+        stockCodes: sortedCodes.slice(index, index + size),
+      });
+    }
+  }
+  return plans;
+}
+
 /**
  * 取日历中不晚于今天的最新交易日
  * @param calendar 升序排列的交易日（YYYY-MM-DD）
@@ -359,6 +430,16 @@ export interface WorkerPoolOptions<T> {
   run: (task: T) => Promise<void>;
   /** 是否继续领取（默认一直领取到 claim 返回 null） */
   shouldContinue?: () => boolean;
+  /**
+   * 每完成一个任务后让出事件循环。
+   * 默认使用 setImmediate，保证 IPC 与窗口消息在连续任务之间仍能被处理。
+   */
+  yieldToEventLoop?: () => Promise<void>;
+}
+
+/** 默认让出点：setImmediate 在 check 阶段执行，能让 I/O 回调先得到处理 */
+function defaultYieldToEventLoop(): Promise<void> {
+  return new Promise<void>(resolve => setImmediate(resolve));
 }
 
 /**
@@ -368,6 +449,7 @@ export interface WorkerPoolOptions<T> {
 export async function runWorkerPool<T>(options: WorkerPoolOptions<T>): Promise<void> {
   const concurrency = Math.max(1, Math.floor(options.concurrency));
   const shouldContinue = options.shouldContinue ?? (() => true);
+  const yieldToEventLoop = options.yieldToEventLoop ?? defaultYieldToEventLoop;
 
   const worker = async (): Promise<void> => {
     while (shouldContinue()) {
@@ -380,6 +462,7 @@ export async function runWorkerPool<T>(options: WorkerPoolOptions<T>): Promise<v
       } catch {
         // 单任务异常不得中断整个池；具体错误由 run 内部记录到任务状态
       }
+      await yieldToEventLoop();
     }
   };
 

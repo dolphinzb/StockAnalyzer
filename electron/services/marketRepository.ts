@@ -14,6 +14,7 @@ import type {
   SuspensionDataState,
 } from '../../shared/types';
 import type { SqlValue } from '../sqliteEngine';
+import { isFund } from '../../shared/utils/securities';
 import {
   executeMarket,
   getMarketMeta,
@@ -68,11 +69,15 @@ export interface MarketSecurityInput {
   fetchedAt: number;
 }
 
+/** 证券类型：由代码经 `isFund()` 单一推导，不由来源填写 */
+export type MarketSecurityType = 'STOCK' | 'FUND';
+
 /** 证券主数据读取行 */
 export interface MarketSecurityRow {
   code: string;
   exchange: MarketExchange;
   name: string;
+  type: MarketSecurityType;
   listDate: string | null;
   delistDate: string | null;
   isActive: boolean;
@@ -173,11 +178,14 @@ export function mergeSecurityRecord(
   existing: MarketSecurityRow | null,
   incoming: MarketSecurityInput
 ): MarketSecurityRow | null {
+  // 类型只由代码推导，来源不参与，避免基金被写成 STOCK
+  const type: MarketSecurityType = isFund(incoming.code) ? 'FUND' : 'STOCK';
   if (!existing) {
     return {
       code: incoming.code,
       exchange: incoming.exchange,
       name: incoming.name.trim() !== '' ? incoming.name.trim() : incoming.code,
+      type,
       listDate: incoming.listDate,
       delistDate: incoming.delistDate,
       isActive: incoming.isActive,
@@ -200,6 +208,7 @@ export function mergeSecurityRecord(
         : existing.name !== ''
           ? existing.name
           : incoming.code,
+    type,
     // 低优先级来源只能补空字段，不能清空已有日期
     listDate: incoming.listDate ?? existing.listDate,
     delistDate: incoming.delistDate ?? existing.delistDate,
@@ -253,6 +262,8 @@ export function mergeSecurityBatches(
 
 /**
  * 写入证券主数据（UPSERT）
+ *
+ * `type` 由 `isFund(code)` 推导后参数化写入，重复同步不会把基金改写为 `STOCK`。
  */
 export function saveSecurities(
   db: MarketDatabase,
@@ -264,10 +275,11 @@ export function saveSecurities(
       executeMarket(
         `INSERT INTO securities
            (code, exchange, name, type, list_date, delist_date, is_active, code_source, fetched_at, updated_at)
-         VALUES (?, ?, ?, 'STOCK', ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(code) DO UPDATE SET
            exchange = excluded.exchange,
            name = excluded.name,
+           type = excluded.type,
            list_date = excluded.list_date,
            delist_date = excluded.delist_date,
            is_active = excluded.is_active,
@@ -278,6 +290,7 @@ export function saveSecurities(
           row.code,
           row.exchange,
           row.name,
+          isFund(row.code) ? 'FUND' : 'STOCK',
           row.listDate,
           row.delistDate,
           row.isActive ? 1 : 0,
@@ -298,7 +311,7 @@ export function listSecurities(
 ): MarketSecurityRow[] {
   const where = options.activeOnly ? 'WHERE is_active = 1' : '';
   const rows = queryMarketRows(
-    `SELECT code, exchange, name, list_date, delist_date, is_active, code_source
+    `SELECT code, exchange, name, type, list_date, delist_date, is_active, code_source
      FROM securities ${where} ORDER BY code`,
     [],
     db
@@ -309,7 +322,7 @@ export function listSecurities(
 /** 读取单只证券 */
 export function getSecurity(db: MarketDatabase, code: string): MarketSecurityRow | null {
   const rows = queryMarketRows(
-    `SELECT code, exchange, name, list_date, delist_date, is_active, code_source
+    `SELECT code, exchange, name, type, list_date, delist_date, is_active, code_source
      FROM securities WHERE code = ?`,
     [code],
     db
@@ -361,7 +374,7 @@ export function searchSecurities(
   );
   const total = Number(totalValue ?? 0);
   const rows = queryMarketRows(
-    `SELECT code, exchange, name, list_date, delist_date, is_active, code_source
+    `SELECT code, exchange, name, type, list_date, delist_date, is_active, code_source
      FROM securities ${whereSql}
      ORDER BY code ASC LIMIT ? OFFSET ?`,
     [...params, pageSize, (page - 1) * pageSize],
@@ -376,10 +389,11 @@ function toSecurityRow(row: SqlValue[]): MarketSecurityRow {
     code: String(row[0]),
     exchange: String(row[1]) as MarketExchange,
     name: String(row[2]),
-    listDate: row[3] === null ? null : String(row[3]),
-    delistDate: row[4] === null ? null : String(row[4]),
-    isActive: Number(row[5]) === 1,
-    codeSource: String(row[6]) as MarketCodeSource,
+    type: (String(row[3]) === 'FUND' ? 'FUND' : 'STOCK') as MarketSecurityType,
+    listDate: row[4] === null ? null : String(row[4]),
+    delistDate: row[5] === null ? null : String(row[5]),
+    isActive: Number(row[6]) === 1,
+    codeSource: String(row[7]) as MarketCodeSource,
   };
 }
 
@@ -865,6 +879,21 @@ export function countAdjustFactors(db: MarketDatabase, stockCode: string): numbe
   );
 }
 
+/** 读取某股票某复权类型的最近一个因子值（无记录返回 null） */
+export function readLatestAdjustFactor(
+  db: MarketDatabase,
+  stockCode: string,
+  adjust: 'qfq' | 'hfq'
+): number | null {
+  const column = adjust === 'qfq' ? 'qfq_factor' : 'hfq_factor';
+  const value = queryMarketValue<number | null>(
+    `SELECT ${column} FROM adjust_factors WHERE stock_code = ? ORDER BY trade_date DESC LIMIT 1`,
+    [stockCode],
+    db
+  );
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 /**
  * 读取某股票某复权类型的逐日因子
  * @param adjust 'qfq' | 'hfq'
@@ -1126,7 +1155,10 @@ export function readMarketKline(db: MarketDatabase, query: MarketKlineQuery): Ma
 }
 
 /**
- * 追加质量异常记录（只追加，不阻断导入）
+ * 写入质量异常记录（不阻断导入）
+ *
+ * 按 `(stock_code, trade_date, issue_type)` 幂等：同一缺口重复检测时覆盖旧行，
+ * 避免任务重跑堆积重复记录。
  */
 export function insertQualityIssues(
   db: MarketDatabase,
@@ -1138,6 +1170,13 @@ export function insertQualityIssues(
   }
   transactionMarket(() => {
     for (const issue of issues) {
+      // trade_date 可能为 NULL，用 IS 而非 = 才能命中空值行
+      executeMarket(
+        `DELETE FROM data_quality_issues
+         WHERE stock_code = ? AND trade_date IS ? AND issue_type = ?`,
+        [issue.stockCode, issue.tradeDate, issue.issueType],
+        db
+      );
       executeMarket(
         `INSERT INTO data_quality_issues (stock_code, trade_date, issue_type, detail, created_at)
          VALUES (?, ?, ?, ?, ?)`,
@@ -1356,6 +1395,44 @@ export function setTasksPending(
   return modified;
 }
 
+/**
+ * 清理不再属于真实缺口、但仍停留在 pending 的日线任务。
+ *
+ * 只把状态改为 success，保留 `last_success_date`，不删除任务行；
+ * 停牌覆盖任务因此不会推进断点，复牌后仍可重新分类为真实缺口。
+ * @param keepTaskKeys 仍需保持 pending 的真实缺口任务键
+ * @returns 清理的任务数
+ */
+export function markPendingDailyTasksSuccessExcept(
+  db: MarketDatabase,
+  keepTaskKeys: readonly string[],
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  const keep = new Set(keepTaskKeys);
+  const staleTaskKeys = listDailyTasks(db)
+    .filter(task => task.status === 'pending')
+    .map(task => buildTaskKey(task.stockCode, task.dataKind))
+    .filter(taskKey => !keep.has(taskKey));
+
+  if (staleTaskKeys.length === 0) {
+    return 0;
+  }
+
+  let modified = 0;
+  transactionMarket(() => {
+    for (const taskKey of staleTaskKeys) {
+      modified += executeMarket(
+        `UPDATE sync_state
+         SET status = 'success', retry_count = 0, next_retry_at = NULL, last_error = NULL, updated_at = ?
+         WHERE task_key = ? AND status = 'pending'`,
+        [now, taskKey],
+        db
+      );
+    }
+  }, db);
+  return modified;
+}
+
 /** 增量补跑汇总（只统计在市证券的日线任务） */
 export interface MarketIncrementalSummary {
   /** 在市证券的日线任务总数（应为 在市政券数 × 1） */
@@ -1364,14 +1441,21 @@ export interface MarketIncrementalSummary {
   missingLastSuccess: number;
   /** 真实待补任务数（不含停牌覆盖任务） */
   behindCount: number;
-  /** 真实待补任务中最小的 last_success_date */
-  earliestLastSuccess: string | null;
+  /**
+   * 真实待补任务中最小的有效缺失首日（跳过已确认停牌覆盖的交易日）。
+   * 用于页面“真实最早缺失日期”，不是断点起点。
+   */
+  earliestGapStart: string | null;
   /** 因缺失尾部被已确认停牌覆盖而排除的任务数 */
   suspensionCoveredTaskCount: number;
   /** 停牌覆盖任务中最早的缺失首日 */
   suspensionCoveredEarliestDate: string | null;
   /** 真实待补任务键 */
   realGapTaskKeys: string[];
+  /** 真实待补任务的缺失首日（断点起点，含停牌日），供批量预取计算写入范围 */
+  gapStartByTaskKey: Record<string, string>;
+  /** 真实待补任务的 last_success_date，按任务键索引，供批量预取作为请求锚点 */
+  anchorByTaskKey: Record<string, string>;
   /** 停牌覆盖任务键 */
   suspensionCoveredTaskKeys: string[];
 }
@@ -1438,8 +1522,10 @@ export function summarizeIncrementalTasks(
   );
 
   const realGapTaskKeys: string[] = [];
+  const gapStartByTaskKey: Record<string, string> = {};
+  const anchorByTaskKey: Record<string, string> = {};
   const suspensionCoveredTaskKeys: string[] = [];
-  let earliestLastSuccess: string | null = null;
+  let earliestGapStart: string | null = null;
   let suspensionCoveredEarliestDate: string | null = null;
 
   for (const item of classified) {
@@ -1458,11 +1544,15 @@ export function summarizeIncrementalTasks(
     }
 
     realGapTaskKeys.push(item.taskKey);
+    gapStartByTaskKey[item.taskKey] = item.firstMissingDate;
+    if (item.lastSuccessDate !== null) {
+      anchorByTaskKey[item.taskKey] = item.lastSuccessDate;
+    }
     if (
-      item.lastSuccessDate !== null &&
-      (earliestLastSuccess === null || item.lastSuccessDate < earliestLastSuccess)
+      item.effectiveFirstMissingDate !== null &&
+      (earliestGapStart === null || item.effectiveFirstMissingDate < earliestGapStart)
     ) {
-      earliestLastSuccess = item.lastSuccessDate;
+      earliestGapStart = item.effectiveFirstMissingDate;
     }
   }
 
@@ -1470,10 +1560,12 @@ export function summarizeIncrementalTasks(
     activeTaskCount,
     missingLastSuccess,
     behindCount: realGapTaskKeys.length,
-    earliestLastSuccess,
+    earliestGapStart,
     suspensionCoveredTaskCount: suspensionCoveredTaskKeys.length,
     suspensionCoveredEarliestDate,
     realGapTaskKeys,
+    gapStartByTaskKey,
+    anchorByTaskKey,
     suspensionCoveredTaskKeys,
   };
 }
@@ -1614,6 +1706,38 @@ export function listStocksWithIncompleteFactors(db: MarketDatabase): string[] {
   return rows
     .map(row => (row[0] === null || row[0] === undefined ? '' : String(row[0])))
     .filter(code => code !== '');
+}
+
+/**
+ * 列出「断点停滞」的日线任务
+ *
+ * 条件：日线任务已成功、断点早于阈值日期、库内该证券最后一根日线日期等于断点，且证券在市。
+ * 这类任务不会被调度器领取（`status = 'success'`），断点也不会自动推进，
+ * 需要由同步服务启动时重置为 `pending` 才能重跑。
+ * 退市证券（`is_active = 0`）不参与：它们的最后一根日线本就停在退市日。
+ * @param thresholdDate 断点阈值（早于该日视为落后）
+ */
+export function listStalledRawDailyTasks(
+  db: MarketDatabase,
+  thresholdDate: string
+): Array<{ taskKey: string; stockCode: string }> {
+  const rows = queryMarketRows(
+    `SELECT s.task_key, s.stock_code
+     FROM sync_state s
+     JOIN securities sec ON sec.code = s.stock_code
+     WHERE s.data_kind = 'raw_daily'
+       AND s.status = 'success'
+       AND s.stock_code IS NOT NULL
+       AND s.last_success_date IS NOT NULL
+       AND s.last_success_date < ?
+       AND sec.is_active = 1
+       AND (SELECT MAX(r.trade_date) FROM kline_daily_raw r WHERE r.stock_code = s.stock_code)
+           = s.last_success_date
+     ORDER BY s.last_success_date, s.stock_code`,
+    [thresholdDate],
+    db
+  );
+  return rows.map(row => ({ taskKey: String(row[0]), stockCode: String(row[1]) }));
 }
 
 /** 读取全部日线任务（增量计划用） */

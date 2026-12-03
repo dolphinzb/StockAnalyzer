@@ -86,6 +86,10 @@ function exchangeLabel(value: SecuritiesDirectoryItem['exchange']): string {
   return '北';
 }
 
+function typeLabel(value: SecuritiesDirectoryItem['type']): string {
+  return value === 'FUND' ? '基金' : '股票';
+}
+
 async function loadPage(): Promise<void> {
   const seq = ++requestSeq;
   loading.value = true;
@@ -288,6 +292,7 @@ onUnmounted(() => {
           <tr>
             <th>代码</th>
             <th>名称</th>
+            <th>类型</th>
             <th>交易所</th>
             <th>上市日期</th>
             <th>退市日期</th>
@@ -299,6 +304,7 @@ onUnmounted(() => {
           <tr v-for="item in items" :key="item.code">
             <td class="code-cell">{{ item.code }}</td>
             <td>{{ item.name }}</td>
+            <td>{{ typeLabel(item.type) }}</td>
             <td>{{ exchangeLabel(item.exchange) }}</td>
             <td>{{ dateOrDash(item.listDate) }}</td>
             <td>{{ dateOrDash(item.delistDate) }}</td>

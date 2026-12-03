@@ -314,6 +314,7 @@ export const SCHEMAS = {
   marketSecuritiesList: [
     v.object('query', {
       keyword: v.optional(v.string('query.keyword', { allowEmpty: true, maxLength: 64 }), ''),
+      type: v.optional(v.enumOf('query.type', ['ALL', 'STOCK', 'FUND']), 'ALL'),
       exchange: v.optional(v.enumOf('query.exchange', ['ALL', 'SH', 'SZ', 'BJ']), 'ALL'),
       status: v.optional(v.enumOf('query.status', ['active', 'all']), 'active'),
       page: v.optional(v.number('query.page', { integer: true, min: 1 }), 1),

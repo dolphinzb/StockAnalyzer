@@ -1188,9 +1188,13 @@ export type SecuritiesExchangeFilter = 'ALL' | 'SH' | 'SZ' | 'BJ';
 /** 证券名录在市状态筛选：active 仅在市，all 含退市 */
 export type SecuritiesStatusFilter = 'active' | 'all';
 
+/** 证券名录类型筛选：ALL 表示不限 */
+export type SecuritiesTypeFilter = 'ALL' | 'STOCK' | 'FUND';
+
 /** 证券名录查询入参（各字段均可缺省，由主进程补默认值） */
 export interface SecuritiesDirectoryQuery {
   keyword?: string;
+  type?: SecuritiesTypeFilter;
   exchange?: SecuritiesExchangeFilter;
   status?: SecuritiesStatusFilter;
   /** 从 1 开始 */

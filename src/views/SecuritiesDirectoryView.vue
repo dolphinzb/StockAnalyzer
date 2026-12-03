@@ -13,6 +13,7 @@ import type {
   SecuritiesDirectoryItem,
   SecuritiesExchangeFilter,
   SecuritiesStatusFilter,
+  SecuritiesTypeFilter,
 } from '../../shared/types';
 
 defineOptions({
@@ -30,6 +31,7 @@ const watchlistStore = useWatchlistStore();
 
 const keywordInput = ref('');
 const keyword = ref('');
+const type = ref<SecuritiesTypeFilter>('ALL');
 const exchange = ref<SecuritiesExchangeFilter>('ALL');
 const status = ref<SecuritiesStatusFilter>('active');
 const page = ref(1);
@@ -48,7 +50,11 @@ let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
 const hasFilters = computed(
-  () => keyword.value.trim() !== '' || exchange.value !== 'ALL' || status.value !== 'active'
+  () =>
+    keyword.value.trim() !== '' ||
+    type.value !== 'ALL' ||
+    exchange.value !== 'ALL' ||
+    status.value !== 'active'
 );
 const showEmpty = computed(
   () => hasLoaded.value && !error.value && !loading.value && total.value === 0
@@ -104,6 +110,7 @@ async function loadPage(): Promise<void> {
   try {
     const result = await api.listSecurities({
       keyword: keyword.value,
+      type: type.value,
       exchange: exchange.value,
       status: status.value,
       page: page.value,
@@ -141,6 +148,12 @@ function onKeywordInput(event: Event): void {
     page.value = 1;
     void loadPage();
   }, 300);
+}
+
+function onTypeChange(event: Event): void {
+  type.value = (event.target as HTMLSelectElement).value as SecuritiesTypeFilter;
+  page.value = 1;
+  void loadPage();
 }
 
 function onExchangeChange(event: Event): void {
@@ -184,6 +197,7 @@ function clearFilters(): void {
   }
   keywordInput.value = '';
   keyword.value = '';
+  type.value = 'ALL';
   exchange.value = 'ALL';
   status.value = 'active';
   page.value = 1;
@@ -247,6 +261,14 @@ onUnmounted(() => {
           :value="keywordInput"
           @input="onKeywordInput"
         />
+      </label>
+      <label class="filter-field">
+        <span class="filter-label">类型</span>
+        <select class="select" :value="type" @change="onTypeChange">
+          <option value="ALL">全部类型</option>
+          <option value="STOCK">股票</option>
+          <option value="FUND">基金</option>
+        </select>
       </label>
       <label class="filter-field">
         <span class="filter-label">交易所</span>

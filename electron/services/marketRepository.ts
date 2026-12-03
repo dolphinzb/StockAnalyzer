@@ -340,12 +340,13 @@ export function countSecurities(db: MarketDatabase, activeOnly = false): number 
   return Number(value ?? 0);
 }
 
-/** 分页查询证券名录：关键字按代码/名称包含匹配，交易所与在市状态可组合 */
+/** 分页查询证券名录：关键字按代码/名称包含匹配，类型、交易所与在市状态可组合 */
 export function searchSecurities(
   db: MarketDatabase,
   query: SecuritiesDirectoryQuery = {}
 ): SecuritiesDirectoryPage {
   const keyword = (query.keyword ?? '').trim();
+  const type = query.type ?? 'ALL';
   const exchange = query.exchange ?? 'ALL';
   const status = query.status ?? 'active';
   const page = query.page ?? 1;
@@ -355,6 +356,10 @@ export function searchSecurities(
   const params: SqlValue[] = [];
   if (status === 'active') {
     conditions.push('is_active = 1');
+  }
+  if (type !== 'ALL') {
+    conditions.push('type = ?');
+    params.push(type);
   }
   if (exchange !== 'ALL') {
     conditions.push('exchange = ?');

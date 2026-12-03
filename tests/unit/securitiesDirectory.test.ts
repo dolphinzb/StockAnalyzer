@@ -153,3 +153,59 @@ describe('证券名录分页查询', () => {
     expect(result.items).toHaveLength(1);
   });
 });
+
+describe('证券名录类型筛选', () => {
+  beforeEach(() => {
+    saveSecurities(db, [
+      security('510050', 'SH', '50ETF'),
+      security('588000', 'SH', '科创50'),
+      security('159915', 'SZ', '创业板ETF'),
+    ]);
+  });
+
+  it('仅筛选基金时只返回 FUND 记录', () => {
+    const result = searchSecurities(db, { type: 'FUND', status: 'active' });
+
+    expect(result.items.map(item => item.code)).toEqual(['159915', '510050', '588000']);
+    expect(result.items.every(item => item.type === 'FUND')).toBe(true);
+    expect(result.total).toBe(3);
+  });
+
+  it('仅筛选股票时不含基金记录', () => {
+    const result = searchSecurities(db, { type: 'STOCK', status: 'active' });
+
+    expect(result.items.map(item => item.code)).toEqual([
+      '000001',
+      '000002',
+      '600000',
+      '600519',
+      '920000',
+    ]);
+    expect(result.items.every(item => item.type === 'STOCK')).toBe(true);
+    expect(result.total).toBe(5);
+  });
+
+  it('类型与交易所、状态、关键字组合生效', () => {
+    const result = searchSecurities(db, {
+      type: 'FUND',
+      exchange: 'SH',
+      status: 'active',
+      keyword: '科创',
+    });
+
+    expect(result.items.map(item => item.code)).toEqual(['588000']);
+    expect(result.total).toBe(1);
+  });
+
+  it('total 与类型筛选一致', () => {
+    const result = searchSecurities(db, { type: 'FUND', pageSize: 1 });
+
+    expect(result.total).toBe(3);
+    expect(result.items).toHaveLength(1);
+  });
+
+  it('缺省类型不过滤，与 ALL 行为一致', () => {
+    expect(searchSecurities(db)).toEqual(searchSecurities(db, { type: 'ALL' }));
+    expect(searchSecurities(db).total).toBe(8);
+  });
+});

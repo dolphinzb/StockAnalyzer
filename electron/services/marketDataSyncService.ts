@@ -38,6 +38,7 @@ import {
   lastFailedError,
   listFailedTasks,
   listSecurities,
+  listStalledRawDailyTasks,
   listStocksWithIncompleteFactors,
   listTradingCalendar,
   markPendingDailyTasksSuccessExcept,
@@ -65,14 +66,22 @@ import {
   type MarketTaskRow,
 } from './marketRepository';
 import {
+  buildGapIssues,
   detectDuplicateDates,
   detectFactorInvalid,
   detectGap,
   detectOhlcInvalid,
   detectPriceJump,
   detectStale,
+  GAP_ISSUE_LIMIT,
+  GAP_REASON_BOTH_MISSING,
+  GAP_REASON_SOURCE_MISSING,
   type MarketQualityIssue,
 } from './marketQuality';
+import {
+  createEastmoneyGapNavigator,
+  type GapNavigator,
+} from './marketGapNavigator';
 import type { MarketDailyBar } from './marketPeriod';
 import {
   BACKFILL_START_DATE,
@@ -184,6 +193,8 @@ export interface MarketSyncDeps {
   fetchText: MarketHttpFetch;
   /** 停复牌服务；未注入时按不可用处理（不回退排除任何任务） */
   suspension?: MarketSuspensionService;
+  /** 缺口日期探针；未注入时使用东财探针（只读日期，不写库） */
+  navigator?: GapNavigator;
   /** 当前时间（毫秒） */
   now?: () => number;
   /** 休眠（毫秒） */
@@ -231,6 +242,12 @@ const META_LAST_UNIVERSE = 'last_universe_refresh_at';
 const META_BACKFILL_START = 'backfill_start_date';
 /** 刷新证券池只执行的两个市场级任务（不重跑交易日历） */
 const UNIVERSE_TASK_KINDS: readonly MarketDataKind[] = ['active_codes', 'delisted_codes'];
+/** 单证券单次任务最多续拉请求数（防御性上限，避免异常数据造成长循环） */
+export const GAP_RESUME_MAX_REQUESTS = 30;
+/** 日期探针不可用时，逐日探测的交易日上限 */
+export const GAP_RESUME_MAX_DAILY_PROBES = 250;
+/** 断点停滞判定：断点落后最新交易日超过该交易日数即视为停滞 */
+export const STALLED_LOOKBACK_TRADING_DAYS = 30;
 const META_CONCURRENCY = 'sync_concurrency';
 const META_RPS = 'sync_rps';
 
@@ -653,6 +670,48 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   const getLatestTradeDate = (): string | null =>
     latestTradingDay(getCalendar(), localTodayIso(now()));
 
+  /**
+   * 修复「已成功但断点停滞」的日线任务
+   *
+   * 这类任务不会被调度器领取（不是 pending/failed），用户点任何按钮都不会重跑，
+   * 表现为 `last_success_date` 永远停在某个历史日期。命中后置为 `pending` 并保留断点，
+   * 由下一次「开始/继续」通过缺口续拉补齐；不清空断点、不删除已有数据。
+   * @returns 被重置的证券数量
+   */
+  const healStalledDailyTasks = (): number => {
+    try {
+      const latest = getLatestTradeDate();
+      if (!latest) {
+        return 0;
+      }
+      const calendar = getCalendar();
+      const latestIndex = calendar.indexOf(latest);
+      if (latestIndex < 0) {
+        return 0;
+      }
+      const thresholdDate =
+        calendar[Math.max(0, latestIndex - STALLED_LOOKBACK_TRADING_DAYS)];
+      if (!thresholdDate) {
+        return 0;
+      }
+      const stalled = listStalledRawDailyTasks(db, thresholdDate);
+      if (stalled.length === 0) {
+        return 0;
+      }
+      const codes = Array.from(new Set(stalled.map(item => item.stockCode)));
+      resetTasksForStocks(db, codes, nowSec());
+      log.info(
+        `断点停滞自愈：${codes.length} 只证券的日线任务已重置为待补（断点保留）`
+      );
+      return codes.length;
+    } catch (error) {
+      log.warn(`断点停滞自愈失败（不阻断同步）: ${describeSyncError(error)}`);
+      return 0;
+    }
+  };
+
+  healStalledDailyTasks();
+
   /** 确保限速器已创建；批量预取发生在调度器启动前，不能依赖 runScheduler 初始化 */
   const ensureLimiter = (): RateLimiter => {
     if (!limiter) {
@@ -681,6 +740,9 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
 
   /** 带限速的 HTTP 视图 */
   const limitedFetch: MarketHttpFetch = request => limited(() => deps.fetchText(request));
+
+  /** 缺口日期探针：默认东财，只读日期，不写库、不参与因子 */
+  const navigator = deps.navigator ?? createEastmoneyGapNavigator({ fetchText: limitedFetch });
 
   /**
    * 增量启动前批量预取真实缺口证券的原始日线。
@@ -756,10 +818,13 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   const fetchBars = async (
     security: MarketSecurityRow,
     startDate: string,
-    endDate: string
+    endDate: string,
+    options: { cache?: boolean } = {}
   ): Promise<DailyBarRow[]> => {
     const symbol = sdkSymbol(security.code, security.exchange);
-    const cached = readMode() === 'incremental' ? runDailyBarCache.get(symbol) : undefined;
+    const useCache = options.cache ?? true;
+    const cached =
+      useCache && readMode() === 'incremental' ? runDailyBarCache.get(symbol) : undefined;
     if (cached) {
       return cached.filter(bar => bar.tradeDate >= startDate && bar.tradeDate <= endDate);
     }
@@ -773,6 +838,277 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       })
     );
     return toDailyBars(items, startDate, endDate);
+  };
+
+  /** 日期 +1 天（YYYY-MM-DD） */
+  const nextCalendarDay = (isoDate: string): string => {
+    const date = new Date(`${isoDate}T00:00:00Z`);
+    date.setUTCDate(date.getUTCDate() + 1);
+    return date.toISOString().slice(0, 10);
+  };
+
+  /** 本次请求已覆盖（可据此判定缺口）的区间 */
+  interface CoveredRange {
+    start: string;
+    end: string;
+  }
+
+  /** 缺口续拉结果 */
+  interface ResumeResult {
+    /** 所有响应合并后的原始日线（升序） */
+    bars: DailyBarRow[];
+    /** 本次已请求并覆盖的区间；区间内缺失的交易日才允许记为缺口 */
+    coveredRanges: CoveredRange[];
+    /** 日期探针返回的「有数据的交易日」 */
+    navigatorDates: Set<string>;
+    /** 探针是否可用（不可用时缺口原因只能记为「搜狐未返回」） */
+    navigatorAvailable: boolean;
+    /** 预算耗尽，未能追平 endDate（保留断点，下次继续） */
+    exhausted: boolean;
+    /** 探针确认没有更多可取得的数据（断点可推进到终点，避免每次重跑） */
+    noMoreData: boolean;
+  }
+
+  /**
+   * 拉取原始日线，缺口处按「游标推进 + 日期探针导航」续拉
+   *
+   * 搜狐 `hisHq` 的规则：起点当天无数据直接返回空，连续段遇长缺口截断。
+   * 因此响应为空时不能用「回退缓冲」或「固定分片」推进，必须从探针给出的
+   * 「有数据的交易日」重新开始；探针日搜狐仍为空时把指针推进到下一个候选日。
+   * 探针不可用时降级为逐日探测（单日窗口空即证明该日无数据）。
+   */
+  const collectBarsWithResume = async (
+    security: MarketSecurityRow,
+    firstStart: string,
+    endDate: string
+  ): Promise<ResumeResult> => {
+    const byDate = new Map<string, DailyBarRow>();
+    const coveredRanges: CoveredRange[] = [];
+    const navigatorDates = new Set<string>();
+    let navigatorAvailable = true;
+    let exhausted = false;
+    let noMoreData = false;
+    let requests = 0;
+    let probes = 0;
+    let cursor = firstStart;
+    const calendar = getCalendar();
+    const todayIso = localTodayIso(now());
+    // 退市证券不续拉：仍按原有「一次请求」语义处理
+    const resumeEnabled = security.isActive;
+
+    const merge = (rows: readonly DailyBarRow[]): string | null => {
+      let last: string | null = null;
+      for (const row of rows) {
+        byDate.set(row.tradeDate, row);
+        if (last === null || row.tradeDate > last) {
+          last = row.tradeDate;
+        }
+      }
+      return last;
+    };
+
+    const advance = (last: string): string =>
+      nextTradingDay(calendar, last) ?? nextCalendarDay(last);
+
+    /** 未追平时把剩余区间登记为覆盖范围，供缺口记录使用 */
+    const markRemainder = (): void => {
+      if (cursor <= endDate) {
+        coveredRanges.push({ start: cursor, end: endDate });
+      }
+    };
+
+    // 停止调度后立即退出续拉，避免任务结束后继续发请求（例如数据库已关闭）
+    let cancelled = false;
+
+    for (;;) {
+      if (stopped) {
+        cancelled = true;
+        break;
+      }
+      if (cursor > endDate) {
+        break;
+      }
+      if (requests >= GAP_RESUME_MAX_REQUESTS) {
+        exhausted = true;
+        markRemainder();
+        break;
+      }
+
+      // 首次请求可命中增量预取缓存，之后必须直连，否则缓存外的区间会一直为空
+      const fetched = await fetchBars(security, cursor, endDate, {
+        cache: requests === 0 && probes === 0,
+      });
+      requests += 1;
+
+      if (fetched.length > 0) {
+        const last = merge(fetched) ?? cursor;
+        coveredRanges.push({ start: cursor, end: last });
+        if (last >= endDate) {
+          break;
+        }
+        cursor = advance(last);
+        continue;
+      }
+
+      if (!resumeEnabled) {
+        break;
+      }
+
+      // 只剩「今天」这一天且没有数据：当日行情尚未发布，不记缺口、不推进断点
+      if (cursor >= endDate && endDate >= todayIso) {
+        break;
+      }
+
+      // 用日期探针定位「缺口之后第一个有数据的交易日」
+      let matched = false;
+      const navDates = await navigator.fetchDates(
+        { code: security.code, exchange: security.exchange },
+        cursor,
+        endDate
+      );
+      if (navDates === null) {
+        navigatorAvailable = false;
+      } else {
+        navDates.forEach(date => navigatorDates.add(date));
+        for (const date of navDates) {
+          if (stopped) {
+            cancelled = true;
+            break;
+          }
+          if (date < cursor || date > endDate) {
+            continue;
+          }
+          if (probes >= GAP_RESUME_MAX_DAILY_PROBES) {
+            exhausted = true;
+            break;
+          }
+          const candidates = await fetchBars(security, date, endDate, { cache: false });
+          probes += 1;
+          if (candidates.length === 0) {
+            // 探针有数据、搜狐没有：该日已证「数据源缺失」，指针推进到下一个候选日
+            coveredRanges.push({ start: date, end: date });
+            continue;
+          }
+          const last = merge(candidates) ?? date;
+          coveredRanges.push({ start: date, end: last });
+          cursor = last >= endDate ? endDate : advance(last);
+          matched = true;
+          break;
+        }
+      }
+      if (exhausted) {
+        markRemainder();
+        break;
+      }
+      if (cancelled) {
+        break;
+      }
+      if (matched) {
+        // 续拉到 endDate 本身时仍需再请求一次，不能因为 cursor 追平就判定完成
+        if (cursor > endDate) {
+          break;
+        }
+        continue;
+      }
+
+      // 探针可用但没有更多候选日：确认该区间没有更多可取得的数据
+      if (navigatorAvailable) {
+        markRemainder();
+        noMoreData = true;
+        break;
+      }
+
+      // 探针不可用：按交易日逐日探测，单日空即记为已证空
+      const tradingDays = calendar.filter(date => date >= cursor && date <= endDate);
+      let found = false;
+      for (const day of tradingDays) {
+        if (stopped) {
+          cancelled = true;
+          break;
+        }
+        if (probes >= GAP_RESUME_MAX_DAILY_PROBES) {
+          exhausted = true;
+          break;
+        }
+        const single = await fetchBars(security, day, day, { cache: false });
+        probes += 1;
+        coveredRanges.push({ start: day, end: day });
+        if (single.length === 0) {
+          continue;
+        }
+        merge(single);
+        cursor = advance(day);
+        found = true;
+        break;
+      }
+      if (exhausted) {
+        markRemainder();
+        break;
+      }
+      if (cancelled) {
+        break;
+      }
+      if (!found) {
+        markRemainder();
+        noMoreData = true;
+        break;
+      }
+      if (cursor > endDate) {
+        break;
+      }
+    }
+
+    const bars = Array.from(byDate.values()).sort((left, right) =>
+      left.tradeDate.localeCompare(right.tradeDate)
+    );
+    return { bars, coveredRanges, navigatorDates, navigatorAvailable, exhausted, noMoreData };
+  };
+
+  /**
+   * 记录本次请求覆盖区间内的缺口
+   *
+   * 只对「实际请求过」的区间做判定：未请求的区间不记为缺口。
+   * 探针可用且探针没有该交易日 → 「两源均无」；否则（探针有但搜狐没有，或探针不可用）
+   * → 「数据源缺失」。
+   */
+  const recordResumeGaps = (security: MarketSecurityRow, result: ResumeResult): void => {
+    if (result.coveredRanges.length === 0) {
+      return;
+    }
+    const barDates = new Set(result.bars.map(bar => bar.tradeDate));
+    const calendar = getCalendar();
+    const listDate = security.listDate;
+    const sourceMissing: string[] = [];
+    const bothMissing: string[] = [];
+    const seen = new Set<string>();
+
+    for (const range of result.coveredRanges) {
+      for (const date of calendar) {
+        if (date < range.start || date > range.end) {
+          continue;
+        }
+        if (listDate !== null && date < listDate) {
+          continue;
+        }
+        if (barDates.has(date) || seen.has(date)) {
+          continue;
+        }
+        seen.add(date);
+        const knownByNavigator = result.navigatorDates.has(date);
+        if (result.navigatorAvailable && !knownByNavigator) {
+          bothMissing.push(date);
+        } else {
+          sourceMissing.push(date);
+        }
+      }
+    }
+
+    const remaining = GAP_ISSUE_LIMIT;
+    const issues = [
+      ...buildGapIssues(security.code, sourceMissing, GAP_REASON_SOURCE_MISSING, remaining),
+      ...buildGapIssues(security.code, bothMissing, GAP_REASON_BOTH_MISSING, remaining),
+    ].slice(0, remaining);
+    recordIssues(issues);
   };
 
   /** 日线行转因子推导所需的 K 线结构 */
@@ -1050,7 +1386,9 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
 
     const startIso = ymdToIso(startDate);
     const requestStartIso = ymdToIso(requestStartDate);
-    const bars = await fetchBars(security, requestStartIso, endDate);
+    // 缺口续拉：响应为空或截断时继续请求，直到追平或耗尽预算
+    const resumed = await collectBarsWithResume(security, requestStartIso, endDate);
+    const bars = resumed.bars;
     // 前移带回的前一交易日只参与因子推导，不改变断点推进口径
     const newBars = incremental ? bars.filter(bar => bar.tradeDate >= startIso) : bars;
 
@@ -1082,6 +1420,14 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       recordIssues(collectRawIssues(security, newBars, { startDate: startIso, endDate }));
     }
 
+    // 缺口记录独立于「本次是否有新增 bar」：卡死任务也要能留下缺口证据
+    recordResumeGaps(security, resumed);
+    if (resumed.exhausted) {
+      log.warn(`缺口续拉达到预算上限，剩余区间记为缺口（保留断点）: ${stockCode} ${security.name}`);
+    } else if (resumed.noMoreData) {
+      log.info(`缺口续拉未取得更多数据，断点推进到 ${endDate}: ${stockCode} ${security.name}`);
+    }
+
     // 因子由同一批原始日线推导：全量/补算走库内全历史重算，增量按需合并或重标定
     if (incremental) {
       if (newBars.length > 0) {
@@ -1097,6 +1443,11 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
 
     if (bars.length === 0) {
       // 未上市期间或区间内无交易日：视为正常结果，断点推进到终点
+      return endDate;
+    }
+
+    // 探针确认没有更多可取得的数据：断点推进到终点，避免每次运行重复探测同一缺口
+    if (resumed.noMoreData) {
       return endDate;
     }
 

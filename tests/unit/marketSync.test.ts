@@ -49,6 +49,7 @@ import {
 } from '../../electron/services/marketSyncPolicy';
 import {
   countTasks,
+  getSecurity,
   getTask,
   insertPendingTasks,
   listTradingCalendar,
@@ -1340,6 +1341,46 @@ describe('手动增量补跑', () => {
     expect(raw.every(row => row.tradeDate >= '2026-11-18')).toBe(true);
   });
 
+  it('基金任务落后于最新交易日时按断点参与增量补跑', async () => {
+    seedIncrementalDb({ '600519': '2026-11-24', '000001': '2026-11-24' });
+    saveSecurities(
+      db,
+      [
+        {
+          code: '588000',
+          exchange: 'SH',
+          name: '科创50ETF华夏',
+          listDate: '2020-11-16',
+          delistDate: null,
+          isActive: true,
+          codeSource: 'sse_name',
+          fetchedAt: 1,
+        },
+      ],
+      1
+    );
+    insertPendingTasks(db, [{ stockCode: '588000', dataKind: 'raw_daily' }], 1);
+    markTaskSuccess(db, buildTaskKey('588000', 'raw_daily'), '2026-11-19', 1);
+
+    const fake = makeBatchSdk();
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
+
+    expect((await service.incremental()).success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    // 只补基金，股票已是最新交易日
+    expect(fake.batchRequests).toHaveLength(1);
+    expect(fake.batchRequests[0].symbols).toEqual(['sh588000']);
+    expect(fake.batchRequests[0].startDate).toBe('20261119');
+    expect(fake.batchRequests[0].endDate).toBe('20261124');
+    expect(fake.requests).toHaveLength(0);
+
+    expect(getTask(db, buildTaskKey('588000', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+    const raw = readDailyRaw(db, '588000');
+    expect(raw.every(row => row.tradeDate >= '2026-11-20')).toBe(true);
+    expect(raw.some(row => row.tradeDate === '2026-11-24')).toBe(true);
+  });
+
   it('批量预取请求按限速器节奏发出', async () => {
     const securities: MarketSecurityInput[] = Array.from({ length: 51 }, (_, index) => ({
       code: String(600000 + index),
@@ -1687,6 +1728,33 @@ describe('刷新证券池', () => {
     await service.start();
     await waitFor(() => !service?.isRunning());
     expect(getMarketMeta('sync_mode', db)).toBe('full');
+  });
+
+  it('证券池纳入场内基金后为其生成日线任务，股票任务状态不变', async () => {
+    seedCompletedDb();
+    const fake = makeSdk({
+      codes: ['600519', '000001', '588000'],
+      names: { sh588000: '科创50ETF华夏' },
+    });
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
+
+    const result = await service.refreshUniverse();
+    expect(result.success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    expect(getSecurity(db, '588000')).toMatchObject({
+      exchange: 'SH',
+      type: 'FUND',
+      codeSource: 'sdk_active',
+    });
+    expect(getTask(db, buildTaskKey('588000', 'raw_daily'))?.status).toBe('success');
+    expect(getTask(db, buildTaskKey('588000', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+
+    // 已有股票任务不被重置，也不重复下载
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.status).toBe('success');
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+    expect(fake.requests.filter(request => request.symbol === 'sh600519')).toHaveLength(0);
+    expect(fake.requests.filter(request => request.symbol === 'sh588000')).toHaveLength(1);
   });
 
   it('重复刷新不产生重复任务，也不重复下载', async () => {

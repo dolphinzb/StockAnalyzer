@@ -3,6 +3,7 @@
  *
  * 证券池来源（design D6 / D11）：
  * - 在市：上交所 `commonQuery.do`、深交所 `/api/report/ShowReport/data` JSON 分页、北交所 `nqxxCnzq.do` POST 分页
+ * - 场内基金：上交所 `commonSoaQuery.do` 的 `FUND_LIST`（按 `fundType/subClass` 分类）、深交所 `CATALOGID=1956 / TABKEY=tab1`
  * - 退市：上交所 `COMPANY_STATUS=3`、深交所 `CATALOGID=1793_ssgs / TABKEY=tab2`、北交所人工/静态兜底
  * - `stock-sdk` 全量代码列表作为交叉校验与兜底（code_source = sdk_active）
  *
@@ -26,6 +27,7 @@ import {
 } from './marketRepository';
 import { BSE_DELISTED_FALLBACK, MANUAL_SECURITIES } from './marketManualOverrides';
 import { toSdkCode, type MarketSdkLike } from './marketSdkClient';
+import { isFund } from '../../shared/utils/securities';
 
 /** HTTP 请求描述 */
 export interface MarketHttpRequest {
@@ -83,6 +85,32 @@ const SSE_MAX_PAGES = 40;
 const SSE_PAGE_SIZE = 500;
 /** 深交所名录分页上限 */
 const SZSE_MAX_PAGES = 400;
+/** 上交所基金名录接口（与股票名录不同的 sqlId 与域名） */
+const SSE_FUND_URL = 'https://query.sse.com.cn/commonSoaQuery.do';
+/** 上交所基金名录 sqlId */
+const SSE_FUND_SQL_ID = 'FUND_LIST';
+/**
+ * 上交所基金名录分类组合（实测 fundType=00 下这 7 个 subClass 有数据）
+ * - 01 单市场 ETF / 03 跨市场 ETF / 09 科创板 ETF
+ * - 02 债券 ETF / 05 货币 ETF / 06 商品 ETF / 08 REITs
+ * 接口忽略 `pageHelp.pageSize` 并一次返回整类结果（pageCount 恒为 1），分页循环只作防御。
+ */
+const SSE_FUND_CLASSES: ReadonlyArray<{ fundType: string; subClass: string }> = [
+  { fundType: '00', subClass: '01' },
+  { fundType: '00', subClass: '02' },
+  { fundType: '00', subClass: '03' },
+  { fundType: '00', subClass: '05' },
+  { fundType: '00', subClass: '06' },
+  { fundType: '00', subClass: '08' },
+  { fundType: '00', subClass: '09' },
+];
+/** 上交所基金名录分页上限（单类一次返回，仅作防御） */
+const SSE_FUND_MAX_PAGES = 5;
+/** 上交所基金名录单页条数（接口请求参数，实际返回以接口为准） */
+const SSE_FUND_PAGE_SIZE = 10000;
+/** 深交所基金名录 catalogId / tabKey */
+const SZSE_FUND_CATALOG_ID = '1956';
+const SZSE_FUND_TAB_KEY = 'tab1';
 /** 北交所名录分页上限 */
 const BSE_MAX_PAGES = 100;
 /** 交易日历来源标识 */
@@ -169,6 +197,28 @@ export function inferExchange(code: string): MarketExchange | null {
  */
 export function isAShareCode(code: string): boolean {
   return inferExchange(code) !== null;
+}
+
+/**
+ * 6 位代码 → 可入池证券的交易所（A 股普通股 + 沪深场内基金）
+ *
+ * 基金号段复用 `isFund()` 单一事实源：`5` 开头映射 `SH`，`15/16/18` 开头映射 `SZ`。
+ * B 股、可转债、指数仍返回 null。
+ */
+export function inferSecurityExchange(code: string): MarketExchange | null {
+  const stockExchange = inferExchange(code);
+  if (stockExchange !== null) {
+    return stockExchange;
+  }
+  if (!/^\d{6}$/.test(code) || !isFund(code)) {
+    return null;
+  }
+  return code.startsWith('5') ? 'SH' : 'SZ';
+}
+
+/** 是否属于证券池支持范围（A 股普通股或沪深场内基金） */
+export function isSupportedSecurityCode(code: string): boolean {
+  return inferSecurityExchange(code) !== null;
 }
 
 /** 从对象中按候选键取值 */
@@ -272,7 +322,71 @@ export function parseBseRows(rows: unknown, isDelisted: boolean): ParsedSecurity
 }
 
 /**
+ * 解析上交所基金名录行
+ * 字段：`fundCode / fundAbbr / listingDate`（接口实测返回 `20201116` 形式）
+ *
+ * 只接受 `isFund()` 识别的场内基金，交易所由 `inferSecurityExchange()` 得到；
+ * 来源复用 `sse_name`，与股票名录共用同一优先级。
+ */
+export function parseSseFundRows(rows: unknown): ParsedSecurity[] {
+  const result: ParsedSecurity[] = [];
+  for (const row of toRecordRows(rows)) {
+    const rawCode = pick(row, ['fundCode', 'FUND_CODE', 'fund_code']);
+    const code = rawCode === null ? '' : String(rawCode).trim();
+    if (!isFund(code)) {
+      continue;
+    }
+    const exchange = inferSecurityExchange(code);
+    if (!exchange) {
+      continue;
+    }
+    const name = stripHtml(pick(row, ['fundAbbr', 'FUND_ABBR', 'secNameFull', 'SEC_NAME']));
+    result.push({
+      code,
+      exchange,
+      name: name !== '' ? name : code,
+      listDate: normalizeDate(pick(row, ['listingDate', 'LIST_DATE', 'LISTING_DATE'])),
+      delistDate: null,
+      isActive: true,
+      codeSource: 'sse_name',
+    });
+  }
+  return result;
+}
+
+/**
+ * 解析深交所基金名录行
+ * 字段：`sys_key / jjywjc / ssrq`；接口把代码与名称包在 `<a>` 标签里，需先剥离 HTML
+ */
+export function parseSzseFundRows(rows: unknown): ParsedSecurity[] {
+  const result: ParsedSecurity[] = [];
+  for (const row of toRecordRows(rows)) {
+    const code = stripHtml(pick(row, ['sys_key', 'SYS_KEY']));
+    if (!isFund(code)) {
+      continue;
+    }
+    const exchange = inferSecurityExchange(code);
+    if (!exchange) {
+      continue;
+    }
+    const name = stripHtml(pick(row, ['jjywjc', 'JJYWJC']));
+    result.push({
+      code,
+      exchange,
+      name: name !== '' ? name : code,
+      listDate: normalizeDate(pick(row, ['ssrq', 'SSRQ'])),
+      delistDate: null,
+      isActive: true,
+      codeSource: 'szse_name',
+    });
+  }
+  return result;
+}
+
+/**
  * 解析 SDK 全量代码列表（支持带 `sh/sz/bj` 前缀与纯数字）
+ *
+ * 交易所判断走 `inferSecurityExchange()`，使 SDK 列表里的场内基金也能以 `sdk_active` 兜底入池。
  */
 export function parseSdkCodes(codes: unknown): ParsedSecurity[] {
   if (!Array.isArray(codes)) {
@@ -282,7 +396,7 @@ export function parseSdkCodes(codes: unknown): ParsedSecurity[] {
   for (const raw of codes) {
     const text = String(raw ?? '').trim().toLowerCase();
     const pure = text.replace(/^(sh|sz|bj)/, '');
-    const exchange = inferExchange(pure);
+    const exchange = inferSecurityExchange(pure);
     if (!exchange) {
       continue;
     }
@@ -389,6 +503,103 @@ export async function fetchSzseSecurities(
       break;
     }
     const parsed = parseSzseRows(block.data, isDelisted);
+    collected.push(...parsed);
+
+    const metadata = (block.metadata ?? {}) as { pagecount?: number; pageno?: number };
+    const pageCount = Number(metadata.pagecount ?? 1);
+    if (parsed.length === 0 || pageNo >= pageCount) {
+      break;
+    }
+  }
+
+  return collected;
+}
+
+/**
+ * 拉取上交所场内基金名录
+ *
+ * 每个 `fundType/subClass` 分类独立请求，单分类失败或空结果不阻断其它分类；
+ * 全部分类都失败时返回空数组，由调用方的 `collect()` 统一记录告警。
+ */
+export async function fetchSseFundSecurities(deps: UniverseDeps): Promise<ParsedSecurity[]> {
+  const collected: ParsedSecurity[] = [];
+
+  for (const { fundType, subClass } of SSE_FUND_CLASSES) {
+    for (let pageNo = 1; pageNo <= SSE_FUND_MAX_PAGES; pageNo += 1) {
+      const params = new URLSearchParams({
+        sqlId: SSE_FUND_SQL_ID,
+        fundType,
+        subClass,
+        'pageHelp.pageSize': String(SSE_FUND_PAGE_SIZE),
+        'pageHelp.pageNo': String(pageNo),
+        'pageHelp.beginPage': String(pageNo),
+        'pageHelp.cacheSize': '1',
+        'pageHelp.endPage': String(pageNo),
+      });
+
+      let parsed: ParsedSecurity[] = [];
+      let hasMore = false;
+      try {
+        const text = await deps.fetchText({
+          url: `${SSE_FUND_URL}?${params.toString()}`,
+          headers: { ...SSE_HEADERS },
+        });
+        const payload = parseJsonPayload(text) as {
+          result?: unknown;
+          pageHelp?: { data?: unknown; total?: number; pageCount?: number };
+        };
+        const rows = payload.pageHelp?.data ?? payload.result;
+        parsed = parseSseFundRows(rows);
+        const pageCount = Number(payload.pageHelp?.pageCount ?? 0);
+        hasMore = pageCount > pageNo;
+      } catch (error) {
+        log.warn(`上交所基金名录分类 ${fundType}/${subClass} 失败: ${String(error)}`);
+        break;
+      }
+
+      collected.push(...parsed);
+      if (parsed.length === 0 || !hasMore) {
+        break;
+      }
+    }
+  }
+
+  return collected;
+}
+
+/**
+ * 拉取深交所场内基金名录
+ * - 列表：`CATALOGID=1956 / TABKEY=tab1`，按 `metadata.pagecount` 分页
+ */
+export async function fetchSzseFundSecurities(deps: UniverseDeps): Promise<ParsedSecurity[]> {
+  const collected: ParsedSecurity[] = [];
+
+  for (let pageNo = 1; pageNo <= SZSE_MAX_PAGES; pageNo += 1) {
+    const params = new URLSearchParams({
+      SHOWTYPE: 'JSON',
+      CATALOGID: SZSE_FUND_CATALOG_ID,
+      TABKEY: SZSE_FUND_TAB_KEY,
+      PAGENO: String(pageNo),
+      random: String(Math.random()),
+    });
+    const text = await deps.fetchText({
+      url: `https://www.szse.cn/api/report/ShowReport/data?${params.toString()}`,
+      headers: { ...SZSE_HEADERS },
+    });
+    const payload = parseJsonPayload(text);
+    const blocks = toRecordRows(payload).filter(
+      item => Array.isArray(item.data) && (item.data as unknown[]).length > 0
+    );
+    const tabOf = (item: Record<string, unknown>): unknown =>
+      (item.metadata as Record<string, unknown> | undefined)?.tabkey ?? item.tabkey;
+    const block =
+      blocks.find(item => tabOf(item) === SZSE_FUND_TAB_KEY) ??
+      (blocks.length === 1 ? blocks[0] : undefined);
+
+    if (!block) {
+      break;
+    }
+    const parsed = parseSzseFundRows(block.data);
     collected.push(...parsed);
 
     const metadata = (block.metadata ?? {}) as { pagecount?: number; pageno?: number };
@@ -593,6 +804,8 @@ export async function syncSecuritiesUniverse(
     await collect('上交所在市名录', () => fetchSseSecurities(deps, false), 'sse_name');
     await collect('深交所在市名录', () => fetchSzseSecurities(deps, false), 'szse_name');
     await collect('北交所在市名录', () => fetchBseSecurities(deps, false), 'bse_name');
+    await collect('上交所基金名录', () => fetchSseFundSecurities(deps), 'sse_name');
+    await collect('深交所基金名录', () => fetchSzseFundSecurities(deps), 'szse_name');
     await collect(
       'stock-sdk 代码列表',
       async () => parseSdkCodes(await deps.sdk.getAShareCodeList({ simple: true })),

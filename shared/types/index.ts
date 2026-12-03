@@ -1198,11 +1198,15 @@ export interface SecuritiesDirectoryQuery {
   pageSize?: number;
 }
 
+/** 证券类型：股票或场内基金（由代码经 isFund 推导） */
+export type SecuritiesDirectoryType = 'STOCK' | 'FUND';
+
 /** 证券名录列表项（不含任何价格字段） */
 export interface SecuritiesDirectoryItem {
   code: string;
   name: string;
   exchange: 'SH' | 'SZ' | 'BJ';
+  type: SecuritiesDirectoryType;
   listDate: string | null;
   delistDate: string | null;
   isActive: boolean;

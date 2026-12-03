@@ -206,6 +206,7 @@ describe('证券名录查询入参校验', () => {
 
     expect(query).toEqual({
       keyword: '',
+      type: 'ALL',
       exchange: 'ALL',
       status: 'active',
       page: 1,
@@ -215,10 +216,27 @@ describe('证券名录查询入参校验', () => {
 
   it('接受空白关键字与合法筛选组合', () => {
     const [query] = validateArgs('market:securities:list', SCHEMAS.marketSecuritiesList, [
-      { keyword: '   ', exchange: 'SZ', status: 'all', page: 2, pageSize: 100 },
+      { keyword: '   ', type: 'FUND', exchange: 'SZ', status: 'all', page: 2, pageSize: 100 },
     ]);
 
-    expect(query).toMatchObject({ exchange: 'SZ', status: 'all', page: 2, pageSize: 100 });
+    expect(query).toMatchObject({
+      type: 'FUND',
+      exchange: 'SZ',
+      status: 'all',
+      page: 2,
+      pageSize: 100,
+    });
+  });
+
+  it('接受合法类型枚举并拒绝非法类型', () => {
+    for (const type of ['ALL', 'STOCK', 'FUND']) {
+      expect(() =>
+        validateArgs('market:securities:list', SCHEMAS.marketSecuritiesList, [{ type }])
+      ).not.toThrow();
+    }
+    expect(() =>
+      validateArgs('market:securities:list', SCHEMAS.marketSecuritiesList, [{ type: 'BOND' }])
+    ).toThrow(/query\.type/);
   });
 
   it('拒绝超出上限的 pageSize、非法交易所与非整数页码', () => {

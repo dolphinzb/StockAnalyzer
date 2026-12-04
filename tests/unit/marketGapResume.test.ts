@@ -36,6 +36,7 @@ import {
   replaceAdjustFactors,
   replaceTradingCalendar,
   saveSecurities,
+  setTasksPending,
   upsertDailyRaw,
 } from '../../electron/services/marketRepository';
 import {
@@ -94,14 +95,15 @@ afterEach(() => {
 function sohuBars(
   dataDates: ReadonlySet<string>,
   start: string,
-  end: string
+  end: string,
+  calendar: readonly string[] = CALENDAR
 ): MarketKlineItem[] {
   if (!dataDates.has(start)) {
     return [];
   }
   const dates: string[] = [];
   let gap = 0;
-  for (const day of CALENDAR) {
+  for (const day of calendar) {
     if (day < start) {
       continue;
     }
@@ -133,7 +135,10 @@ function sohuBars(
   }));
 }
 
-function makeSdk(dataDates: ReadonlySet<string>): { sdk: MarketSdkLike; calls: string[] } {
+function makeSdk(
+  dataDates: ReadonlySet<string>,
+  calendar: readonly string[] = CALENDAR
+): { sdk: MarketSdkLike; calls: string[] } {
   const calls: string[] = [];
   const sdk: MarketSdkLike = {
     async getHistoryKline(_symbol, options) {
@@ -142,13 +147,13 @@ function makeSdk(dataDates: ReadonlySet<string>): { sdk: MarketSdkLike; calls: s
       calls.push(`${start}~${end}`);
       const isoStart = `${start.slice(0, 4)}-${start.slice(4, 6)}-${start.slice(6, 8)}`;
       const isoEnd = `${end.slice(0, 4)}-${end.slice(4, 6)}-${end.slice(6, 8)}`;
-      return sohuBars(dataDates, isoStart.slice(0, 10), isoEnd);
+      return sohuBars(dataDates, isoStart.slice(0, 10), isoEnd, calendar);
     },
     async getAShareCodeList() {
       return [];
     },
     async getTradingCalendar() {
-      return CALENDAR;
+      return [...calendar];
     },
     async search() {
       return [];
@@ -373,7 +378,7 @@ describe('缺口续拉', () => {
     expect(String(rows[0][0])).toContain('两源均无');
   });
 
-  it('当日行情尚未发布时不记缺口、不推进断点', async () => {
+  it('17:00 前当天行情尚未发布时不发单日请求、不记缺口、不推进断点', async () => {
     replaceTradingCalendar(db, [...CALENDAR, '2026-11-25'], 'test');
     seedSecurity('160618', '2014-12-25');
     upsertDailyRaw(
@@ -397,8 +402,9 @@ describe('缺口续拉', () => {
     insertPendingTasks(db, [{ stockCode: '160618', dataKind: 'raw_daily' }], 1);
     markTaskSuccess(db, buildTaskKey('160618', 'raw_daily'), '2026-11-24', 1);
     setMarketMeta({ sync_mode: 'incremental' }, db);
+    setTasksPending(db, [buildTaskKey('160618', 'raw_daily')], 1);
 
-    const { sdk } = makeSdk(new Set(['2026-11-24']));
+    const { sdk, calls } = makeSdk(new Set(['2026-11-24']));
     service = createMarketSyncService({
       db,
       sdk,
@@ -410,9 +416,144 @@ describe('缺口续拉', () => {
     await service.start();
     await waitFor(() => !service?.isRunning());
 
-    // 最新交易日就是「今天」，搜狐尚未发布 → 视为已追平，不写缺口
+    // 17:00 前游标顶到「今天」时直接结束续拉，不再请求 2026-11-25 单日窗口
+    expect(calls).not.toContain('20261125~20261125');
     expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.status).toBe('success');
     expect(countQualityIssues(db, 'gap')).toBe(0);
+  });
+
+  it('17:00 后当天行情尚未发布时仍发起单日请求', async () => {
+    replaceTradingCalendar(db, [...CALENDAR, '2026-11-25'], 'test');
+    seedSecurity('160618', '2014-12-25');
+    upsertDailyRaw(
+      db,
+      '160618',
+      [
+        {
+          tradeDate: '2026-11-24',
+          open: 1,
+          high: 1,
+          low: 1,
+          close: 1,
+          volume: 1,
+          amount: 1,
+          turnoverRate: 0,
+        },
+      ],
+      'test'
+    );
+    replaceAdjustFactors(db, '160618', [{ tradeDate: '2026-11-24', qfqFactor: 1, hfqFactor: 1 }]);
+    insertPendingTasks(db, [{ stockCode: '160618', dataKind: 'raw_daily' }], 1);
+    markTaskSuccess(db, buildTaskKey('160618', 'raw_daily'), '2026-11-24', 1);
+    setMarketMeta({ sync_mode: 'incremental' }, db);
+    setTasksPending(db, [buildTaskKey('160618', 'raw_daily')], 1);
+
+    const { sdk, calls } = makeSdk(new Set(['2026-11-24']));
+    const eveningNow = new Date(2026, 10, 25, 18, 0, 0).getTime();
+    service = createMarketSyncService({
+      db,
+      sdk,
+      navigator: { fetchDates: async () => [] },
+      fetchText: async () => '',
+      now: () => eveningNow,
+      sleep: async () => undefined,
+    });
+    await service.start();
+    await waitFor(() => !service?.isRunning());
+
+    expect(calls).toContain('20261125~20261125');
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.status).toBe('success');
+    expect(countQualityIssues(db, 'gap')).toBe(0);
+  });
+
+  it('历史交易日起点与最新交易日重合仍发起一次单日请求', async () => {
+    seedSecurity('160618', '2014-12-25');
+    upsertDailyRaw(
+      db,
+      '160618',
+      [
+        {
+          tradeDate: '2026-11-23',
+          open: 1,
+          high: 1,
+          low: 1,
+          close: 1,
+          volume: 1,
+          amount: 1,
+          turnoverRate: 0,
+        },
+      ],
+      'test'
+    );
+    replaceAdjustFactors(db, '160618', [{ tradeDate: '2026-11-23', qfqFactor: 1, hfqFactor: 1 }]);
+    insertPendingTasks(db, [{ stockCode: '160618', dataKind: 'raw_daily' }], 1);
+    markTaskSuccess(db, buildTaskKey('160618', 'raw_daily'), '2026-11-23', 1);
+    setMarketMeta({ sync_mode: 'incremental' }, db);
+    setTasksPending(db, [buildTaskKey('160618', 'raw_daily')], 1);
+
+    const { sdk, calls } = makeSdk(new Set(['2026-11-23']));
+    service = createMarketSyncService({
+      db,
+      sdk,
+      navigator: { fetchDates: async () => [] },
+      fetchText: async () => '',
+      now: fixedNow,
+      sleep: async () => undefined,
+    });
+    await service.start();
+    await waitFor(() => !service?.isRunning());
+
+    // 最新交易日 11-24 是历史日（今天是 11-25），17:00 前保护不触发
+    expect(calls).toContain('20261124~20261124');
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+  });
+
+  it('当天数据已发布时 17:00 后正常推进断点', async () => {
+    replaceTradingCalendar(db, [...CALENDAR, '2026-11-25'], 'test');
+    seedSecurity('160618', '2014-12-25');
+    upsertDailyRaw(
+      db,
+      '160618',
+      [
+        {
+          tradeDate: '2026-11-24',
+          open: 1,
+          high: 1,
+          low: 1,
+          close: 1,
+          volume: 1,
+          amount: 1,
+          turnoverRate: 0,
+        },
+      ],
+      'test'
+    );
+    replaceAdjustFactors(db, '160618', [{ tradeDate: '2026-11-24', qfqFactor: 1, hfqFactor: 1 }]);
+    insertPendingTasks(db, [{ stockCode: '160618', dataKind: 'raw_daily' }], 1);
+    markTaskSuccess(db, buildTaskKey('160618', 'raw_daily'), '2026-11-24', 1);
+    setMarketMeta({ sync_mode: 'incremental' }, db);
+    setTasksPending(db, [buildTaskKey('160618', 'raw_daily')], 1);
+
+    const { sdk, calls } = makeSdk(
+      new Set(['2026-11-24', '2026-11-25']),
+      [...CALENDAR, '2026-11-25']
+    );
+    const eveningNow = new Date(2026, 10, 25, 18, 0, 0).getTime();
+    service = createMarketSyncService({
+      db,
+      sdk,
+      navigator: { fetchDates: async () => [] },
+      fetchText: async () => '',
+      now: () => eveningNow,
+      sleep: async () => undefined,
+    });
+    await service.start();
+    await waitFor(() => !service?.isRunning());
+
+    expect(calls).toContain('20261124~20261125');
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-25');
   });
 });
 

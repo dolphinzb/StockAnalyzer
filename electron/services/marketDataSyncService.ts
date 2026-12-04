@@ -892,7 +892,10 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     let probes = 0;
     let cursor = firstStart;
     const calendar = getCalendar();
-    const todayIso = localTodayIso(now());
+    const current = now();
+    const todayIso = localTodayIso(current);
+    // 17:00 前当天日线尚未发布，游标顶到当天时不再发起单日请求
+    const beforePublishCutoff = current < new Date(`${todayIso}T17:00:00`).getTime();
     // 退市证券不续拉：仍按原有「一次请求」语义处理
     const resumeEnabled = security.isActive;
 
@@ -926,6 +929,10 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         break;
       }
       if (cursor > endDate) {
+        break;
+      }
+      // 17:00 前当天日线尚未发布：游标顶到当天时直接结束，不发单日请求、不记缺口
+      if (cursor >= endDate && endDate >= todayIso && beforePublishCutoff) {
         break;
       }
       if (requests >= GAP_RESUME_MAX_REQUESTS) {

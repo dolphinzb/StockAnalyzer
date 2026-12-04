@@ -15,7 +15,6 @@ const emit = defineEmits<{
   edit: [stockId: number];
   delete: [stockId: number];
   toggleMonitor: [stockId: number, enabled: boolean];
-  'download-kline': [stockCode: string];
   'show-kline-chart': [stockCode: string, stockName: string];
 }>();
 
@@ -30,11 +29,6 @@ function handleDelete() {
 function handleToggleMonitor(event: Event) {
   const target = event.target as HTMLInputElement;
   emit('toggleMonitor', props.stock.id, target.checked);
-}
-
-/** 处理下载K线按钮点击 */
-function handleDownloadKline() {
-  emit('download-kline', props.stock.stockCode);
 }
 
 /** 处理股票名称点击，弹出K线图 */
@@ -109,17 +103,6 @@ function getChangeColorClass(value: number | null): string {
       </label>
     </span>
     <span class="col-actions">
-      <button
-        class="btn btn-ghost btn-icon btn-sm"
-        :class="{ 'is-loading': store.isDownloading(stock.stockCode) }"
-        :disabled="store.isDownloading(stock.stockCode)"
-        :title="store.isDownloading(stock.stockCode) ? '下载中' : '下载K线'"
-        aria-label="下载K线"
-        @click="handleDownloadKline"
-      >
-        <span v-if="store.isDownloading(stock.stockCode)" class="spinner"></span>
-        <AppIcon v-else name="download" :size="16" />
-      </button>
       <button class="btn btn-ghost btn-icon btn-sm" title="编辑" aria-label="编辑" @click="handleEdit">
         <AppIcon name="edit" :size="16" />
       </button>
@@ -284,20 +267,4 @@ function getChangeColorClass(value: number | null): string {
   }
 }
 
-/** 加载动画 spinner */
-.spinner {
-  display: inline-block;
-  width: 0.75rem;
-  height: 0.75rem;
-  border: 2px solid var(--border-on-color-subtle);
-  border-top-color: var(--color-primary);
-  border-radius: var(--radius-circle);
-  animation: spin 0.6s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 </style>

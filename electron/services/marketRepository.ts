@@ -793,6 +793,116 @@ export function readDailyRaw(
   }));
 }
 
+/**
+ * 日 K 回退所需的单股最新一根原始日线
+ *
+ * `kline_daily_raw` 只存不复权事实行，因此不存在复权口径选择，直接使用存储值。
+ */
+export interface KlineFallbackQuote {
+  /** 交易日，YYYY-MM-DD */
+  tradeDate: string;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  close: number | null;
+  changeAmount: number | null;
+  changePercent: number | null;
+}
+
+/**
+ * 批量取给定代码集合中每只股票各自最新一根原始日线，用于实时行情缺失时回退。
+ *
+ * 单条 SQL 完成：先按股票分组取 `MAX(trade_date)`，再联接回 `kline_daily_raw` 取整行。
+ * 每行的 `trade_date` 即该股自身的最新交易日，新鲜度由调用方逐股判定。
+ *
+ * @param stockCodes 股票代码列表（纯数字）
+ * @returns 股票代码 → 最新日线；库中无记录的股票不在 Map 中
+ */
+export function readLatestRawQuotes(
+  db: MarketDatabase,
+  stockCodes: readonly string[]
+): Map<string, KlineFallbackQuote> {
+  const quotes = new Map<string, KlineFallbackQuote>();
+  const codes = Array.from(new Set(stockCodes.filter(code => typeof code === 'string' && code !== '')));
+  if (codes.length === 0) {
+    return quotes;
+  }
+
+  const placeholders = codes.map(() => '?').join(', ');
+  const rows = queryMarketRows(
+    `SELECT r.stock_code, r.trade_date, r.open, r.close, r.high, r.low,
+            r.change_amount, r.change_percent
+     FROM kline_daily_raw r
+     INNER JOIN (
+       SELECT stock_code, MAX(trade_date) AS latest
+       FROM kline_daily_raw
+       WHERE stock_code IN (${placeholders})
+       GROUP BY stock_code
+     ) m ON m.stock_code = r.stock_code AND m.latest = r.trade_date`,
+    codes,
+    db
+  );
+
+  for (const row of rows) {
+    const stockCode = String(row[0] ?? '');
+    if (stockCode === '') {
+      continue;
+    }
+    quotes.set(stockCode, {
+      tradeDate: String(row[1] ?? ''),
+      open: toNumber(row[2]),
+      close: toNumber(row[3]),
+      high: toNumber(row[4]),
+      low: toNumber(row[5]),
+      changeAmount: toNumber(row[6]),
+      changePercent: toNumber(row[7]),
+    });
+  }
+
+  return quotes;
+}
+
+/**
+ * 取某股票不晚于指定日期的最近一条不复权收盘价
+ *
+ * @param stockCode 股票代码（纯数字）
+ * @param date 截止日期 YYYY-MM-DD
+ * @param inclusive 是否包含 `date` 当天（`false` 时严格早于该日，用于期初快照）
+ * @returns 收盘价；无记录或收盘价为 null 时返回 null
+ */
+export function readRawCloseOnOrBefore(
+  db: MarketDatabase,
+  stockCode: string,
+  date: string,
+  inclusive = true
+): number | null {
+  const value = queryMarketValue<number>(
+    `SELECT close FROM kline_daily_raw
+     WHERE stock_code = ? AND trade_date ${inclusive ? '<=' : '<'} ?
+     ORDER BY trade_date DESC LIMIT 1`,
+    [stockCode, date],
+    db
+  );
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * 取某股票最新一条非空不复权收盘价
+ *
+ * @param stockCode 股票代码（纯数字）
+ * @returns 收盘价；无记录时返回 null
+ */
+export function readLatestRawClose(db: MarketDatabase, stockCode: string): number | null {
+  const value = queryMarketValue<number>(
+    `SELECT close FROM kline_daily_raw
+     WHERE stock_code = ? AND close IS NOT NULL
+     ORDER BY trade_date DESC LIMIT 1`,
+    [stockCode],
+    db
+  );
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 /** 读取某股票原始日线的最早/最晚交易日 */
 export function getRawDateRange(
   db: MarketDatabase,

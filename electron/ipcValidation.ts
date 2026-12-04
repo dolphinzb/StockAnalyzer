@@ -212,8 +212,6 @@ const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 const TRADE_TYPES = ['BUY', 'SELL', 'DIVIDEND'] as const;
 const TRANSFER_TYPES = ['IN', 'OUT', 'DIVIDEND', 'DIVIDEND_TAX', 'STOCK_BUY', 'STOCK_SELL', 'INTEREST'] as const;
 const API_PROVIDERS = ['sina', 'eastmoney', 'tencent'] as const;
-const KLINE_PERIODS = ['d', 'w', 'm'] as const;
-const ADJUST_TYPES = ['', 'qfq'] as const;
 
 const appConfigValidator = v.object('config', {
   trading: v.object('config.trading', {
@@ -290,18 +288,6 @@ export const SCHEMAS = {
     }),
   ],
   klineGetTradeRecords: [v.string('stockCode', { minLength: 1, maxLength: 32 })],
-  klineDownloadBatch: [
-    v.object('input', {
-      stockCodes: v.arrayOf('input.stockCodes', v.string('stockCodes[]', { minLength: 1 }), { minLength: 1 }),
-      startDate: v.date('input.startDate', 'YYYYMMDD'),
-      endDate: v.date('input.endDate', 'YYYYMMDD'),
-      adjustTypes: v.optional(v.arrayOf('input.adjustTypes', v.enumOf('adjustTypes[]', ADJUST_TYPES)), undefined),
-      periods: v.optional(
-        v.arrayOf('input.periods', v.enumOf('periods[]', KLINE_PERIODS), { minLength: 1, maxLength: 3 }),
-        undefined
-      ),
-    }),
-  ],
   // 行情库同步控制通道均为无入参命令，参数由主进程内部决定
   marketSyncStatus: [],
   marketSyncStart: [],

@@ -2,21 +2,27 @@
 
 **Capability**: market-kline-query  
 **Status**: Active  
-**Last Updated**: 2026-11-27
+**Last Updated**: 2026-12-04
 
 ## Purpose
 
-本规格定义「K 线查看」页面背后的只读查询通道 `market:kline:query`：入参契约、日线复权口径、周/月线周期口径，以及返回字段与排序的稳定性要求。该通道只读取行情库 `~/.stockanalyzer/market_data.db`，不写入任何表，也不复用业务库 `klineAPI` 的读取路径。
+本规格定义行情库只读查询通道 `market:kline:query`：入参契约、日线复权口径、周/月线周期口径，以及返回字段与排序的稳定性要求。该通道只读取行情库 `~/.stockanalyzer/market_data.db`，不写入任何表。行情库是自选股 K 线与「K 线查看」页面共同的读取来源，两条通道共用同一读取层，仅返回结构不同。
 
 ## Requirements
 
 ### Requirement: 系统提供全市场 K 线只读查询通道
 
-系统 SHALL 通过 `market:kline:query` IPC 返回指定证券的历史 K 线，入参包含 `stockCode`、周期 `period`（`d` / `w` / `m`）与复权类型 `adjust`（`none` / `qfq` / `hfq`），并只读取 `~/.stockanalyzer/market_data.db`。该通道 MUST NOT 写入任何数据库表，MUST NOT 复用或修改业务库 `klineAPI` 的读取路径。
+系统 SHALL 通过 `market:kline:query` IPC 返回指定证券的历史 K 线，入参包含 `stockCode`、周期 `period`（`d` / `w` / `m`）与复权类型 `adjust`（`none` / `qfq` / `hfq`），并只读取 `~/.stockanalyzer/market_data.db`。该通道 MUST NOT 写入任何数据库表。
+
+自选股 K 线读取通道 `kline:get-chart-data` SHALL 复用同一行情库读取层获得数据，MUST NOT 再读取业务库 `stockanalyzer.db` 的 K 线表；两条通道的差异仅在返回结构（`MarketKlineBar` 与 `KlineData`），MUST NOT 各自维护独立的读取 SQL。原 `kline:get-data` 通道无渲染层调用方，MUST 删除。
 
 #### Scenario: 查询单只股票日线
 - **WHEN** 渲染进程以 `{ stockCode: '600519', period: 'd', adjust: 'none' }` 调用 `market:kline:query`
 - **THEN** 系统从 `kline_daily_raw` 读取该股票全部原始日线并按交易日升序返回，不访问 `stockanalyzer.db`
+
+#### Scenario: 自选股通道复用同一读取层
+- **WHEN** 渲染进程调用 `kline:get-chart-data` 查询某股票日线前复权数据
+- **THEN** 系统通过与 `market:kline:query` 相同的读取层取得不复权日线与复权因子并在主进程换算，结果与 `market:kline:query` 同口径一致
 
 #### Scenario: 非法周期或复权类型
 - **WHEN** 调用方传入不在 `d/w/m` 内的周期或不在 `none/qfq/hfq` 内的复权类型

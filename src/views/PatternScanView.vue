@@ -20,7 +20,7 @@
  * - 错误/空态/数据不足 三态分支提示
  */
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { REGISTRY } from '../../shared/patterns';
 import type { CandlestickPatternCode, KlineData, PatternDirection, PatternHit, TradeRecord } from '../../shared/types';
 import PatternMultiSelect from '../components/PatternMultiSelect.vue';
@@ -261,17 +261,9 @@ watch(
 );
 
 /**
- * 挂载时订阅 K 线更新事件，确保更新 K 线后形态检测自动刷新
- */
-onMounted(() => {
-  store.setupKlineUpdateListener();
-});
-
-/**
- * 卸载时清理图表资源与事件订阅，避免内存泄漏
+ * 卸载时清理图表资源，避免内存泄漏
  */
 onBeforeUnmount(() => {
-  store.disposeKlineUpdateListener();
   klineChart.destroy();
 });
 </script>
@@ -442,7 +434,7 @@ onBeforeUnmount(() => {
           <span>请先选择股票</span>
         </div>
         <div v-else-if="store.klines.length === 0 && store.currentStock !== null && !store.isDetecting" class="chart-placeholder">
-          <span>暂无 K 线数据，请先下载 K 线</span>
+          <span>行情库暂无该股票数据，请先在行情数据页完成同步</span>
         </div>
 
         <!-- 形态标注 Tooltip -->

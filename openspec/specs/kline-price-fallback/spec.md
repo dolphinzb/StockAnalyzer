@@ -1,35 +1,36 @@
 # kline-price-fallback Specification
 
 ## Purpose
-TBD - created by archiving change fix-cold-start-price-display. Update Purpose after archive.
+
+实时行情不可用时，自选股列表用最近一根日 K 的收盘价兜底展示价格。回退数据来自行情库 `market_data.db` 的原始日线表，并遵守新鲜度、字段映射、与实时价同权以及下发优先级等契约。
 
 ## Requirements
 
 ### Requirement: 日 K 回退数据来源
 
-实时行情缺失时，系统 SHALL 从业务库 `stockanalyzer.db` 的 `kline_daily` 表读取回退价格，MUST NOT 读取 `market_data.db` 的任何表。回退查询 SHALL 以单条批量查询覆盖本轮全部自选股，MUST NOT 为每只股票单独发起一次数据库查询或 IPC 调用。
+实时行情缺失时，系统 SHALL 从行情库 `market_data.db` 的 `kline_daily_raw` 表读取回退价格，MUST NOT 读取业务库 `stockanalyzer.db` 的 `kline_daily / kline_weekly / kline_monthly`。回退查询 SHALL 以单条批量查询覆盖本轮全部自选股，MUST NOT 为每只股票单独发起一次数据库查询或 IPC 调用。
 
-复权类型 SHALL 优先取 `adjust_type = ''`（不复权），该股无不复权数据时取 `adjust_type = 'qfq'`；两者均无数据时该股不回退。
+`kline_daily_raw` 存储的是不复权事实行，回退价 MUST 直接使用其 `close`，MUST NOT 应用 `adjust_factors` 做复权换算。行情库不可用（未初始化或查询失败）时，本轮所有股票 MUST 视为无可用回退价，且 MUST NOT 抛出中断刷新流程的错误。
 
-#### Scenario: 不复权优先
+#### Scenario: 使用不复权收盘价
 
-- **WHEN** 某只股票在 `kline_daily` 中同时存在 `adjust_type = ''` 与 `adjust_type = 'qfq'` 的最新日 K
-- **THEN** 回退价格取不复权行的 `close`
+- **WHEN** 某只股票在 `kline_daily_raw` 中存在最新交易日记录，且 `adjust_factors` 中同时存在该日因子
+- **THEN** 回退价格取 `kline_daily_raw.close`，不乘以任何复权因子
 
-#### Scenario: 仅前复权数据可用
+#### Scenario: 批量查询覆盖全部自选股
 
-- **WHEN** 某只股票只有 `adjust_type = 'qfq'` 的日 K 数据
-- **THEN** 回退价格取前复权行的 `close`，不因缺少不复权数据而判定回退失败
+- **WHEN** 一轮刷新需要为 N 只股票取回退价
+- **THEN** 系统只执行 1 条批量查询取得每只股票的最新日线，不逐只查询
 
 #### Scenario: 完全无 K 线数据
 
-- **WHEN** 某只股票在 `kline_daily` 中没有任何记录（例如新加自选尚未下载 K 线）
+- **WHEN** 某只股票在 `kline_daily_raw` 中没有任何记录（例如新加自选且行情库尚未同步到该股）
 - **THEN** 该股票不产生回退价，保持原有的空值展示
 
-#### Scenario: 不读取行情库
+#### Scenario: 行情库不可用
 
-- **WHEN** `market_data.db` 初始化失败
-- **THEN** 日 K 回退功能仍可正常工作，因为其数据只来自 `stockanalyzer.db`
+- **WHEN** `market_data.db` 未初始化或查询失败
+- **THEN** 本轮不产生任何回退价，刷新流程继续，界面保留原占位符或上一轮价格，不报错
 
 ### Requirement: 回退价的新鲜度判定
 

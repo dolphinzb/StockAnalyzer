@@ -95,12 +95,6 @@ const cases: ChannelCase[] = [
     goodArgs: ['000001'],
   },
   {
-    channel: 'kline:download-batch',
-    schema: SCHEMAS.klineDownloadBatch,
-    badArgs: [undefined],
-    goodArgs: [{ stockCodes: ['000001'], startDate: '20260101', endDate: '20261114', periods: ['d', 'w'] }],
-  },
-  {
     channel: 'market:securities:list',
     schema: SCHEMAS.marketSecuritiesList,
     badArgs: [{ pageSize: 500 }],

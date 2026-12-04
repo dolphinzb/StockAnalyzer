@@ -1,13 +1,15 @@
 import { BrowserWindow } from 'electron';
 import log from 'electron-log';
 import type { AppConfig, IndexData, IndexDirection, QuoteSnapshot } from '../../shared/types';
-import type { KlineFallbackQuote, WatchlistStock } from '../database';
-import { getLatestKlineQuotes, loadConfig } from '../database';
+import type { WatchlistStock } from '../database';
+import { loadConfig } from '../database';
+import { getMarketDb } from '../marketDatabase';
 import { checkAndTriggerAlert, type PriceUpdate } from './alertService';
-import { getLastTradingDay } from './klineDownloadService';
+import { readLatestRawQuotes, type KlineFallbackQuote } from './marketRepository';
 import { getProvider, QuoteProviderError } from './quoteProviders';
 import type { QuoteProvider } from './quoteProviders';
 import { toPrefixedCode } from './quoteProviders/code';
+import { getLastTradingDay } from './tradingDay';
 
 // 指数代码常量（带前缀）
 const INDEX_CODES = ['sh000001', 'sh000688', 'sz399001'];
@@ -281,6 +283,25 @@ export async function fetchStockName(stockCode: string): Promise<StockInfo> {
   }
 }
 
+/**
+ * 读取日 K 回退数据（行情库 `kline_daily_raw` 单条批量查询）
+ *
+ * 行情库未初始化或查询失败时返回空 Map，不中断本轮刷新：回退只是兜底，
+ * 实时行情链路与价格展示不应因行情库异常而失败。
+ * @param stocks 自选股列表
+ * @returns 股票代码 → 最新原始日线
+ */
+function readFallbackQuotes(stocks: WatchlistStock[]): Map<string, KlineFallbackQuote> {
+  try {
+    return readLatestRawQuotes(getMarketDb(), stocks.map(stock => stock.stockCode));
+  } catch (error) {
+    log.warn(
+      `日 K 回退数据读取失败，本轮不回退: ${error instanceof Error ? error.message : String(error)}`
+    );
+    return new Map<string, KlineFallbackQuote>();
+  }
+}
+
 export async function refreshWatchlistQuotes(stocks: WatchlistStock[], config: AppConfig): Promise<PriceUpdate[]> {
   const now = new Date().toISOString();
   const today = getLocalDateString(new Date());
@@ -300,9 +321,7 @@ export async function refreshWatchlistQuotes(stocks: WatchlistStock[], config: A
   recordSuccessfulRealtimeQuotes(stockResults, realtimeQuoteCache, today, now);
   const todayQuotes = filterQuotesByDate(realtimeQuoteCache, today);
 
-  const fallbackQuotes = stocks.length > 0
-    ? getLatestKlineQuotes(stocks.map(s => s.stockCode))
-    : new Map();
+  const fallbackQuotes = stocks.length > 0 ? readFallbackQuotes(stocks) : new Map<string, KlineFallbackQuote>();
   const needsFallback = stockResults.some(r => !r.success || r.price <= 0);
   const previousTradingDay = needsFallback ? await getPreviousTradingDay() : '';
 

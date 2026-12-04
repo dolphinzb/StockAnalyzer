@@ -1,6 +1,8 @@
 import log from 'electron-log';
 import type { DatabaseLike as Database } from '../sqliteEngine';
 import type { FundOverview, HoldingMarketDetail } from '../../shared/types';
+import { getMarketDb, type MarketDatabase } from '../marketDatabase';
+import { readLatestRawClose, readRawCloseOnOrBefore } from './marketRepository';
 
 /** 按资金类型递推账户余额（以分为单位计算，避免浮点误差） */
 export function computeBalance(previousBalance: number, amount: number, type: string): number {
@@ -426,6 +428,18 @@ export class FundService {
   }
 
   /**
+   * 取行情库句柄；未初始化时返回 null，由调用方按「无行情数据」降级
+   */
+  private marketDbOrNull(): MarketDatabase | null {
+    try {
+      return getMarketDb();
+    } catch (error) {
+      log.warn(`行情库不可用，估值将按无数据降级: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+  }
+
+  /**
    * 重新计算指定日期之后的所有记录的账户余额
    * @param afterDate 从此日期之后开始重算（不包含此日期）
    * @param startBalance 可选的起始余额，如果提供则使用该值作为起始余额，否则查询数据库
@@ -579,23 +593,20 @@ export class FundService {
         const stockName = row[1] as string;
         const holdingCount = row[2] as number;
 
-        // 从kline_daily获取指定日期或最近前一个交易日的收盘价（边界与持仓查询一致）
-        // 估值固定使用日线收盘价与不复权口径：前复权价按最新价缩放，与当时实际持仓股数
-        // 相乘会把除权跳空计入市值，导致历史市值和区间盈亏虚增
-        const klineResult = this.db.exec(`
-          SELECT close FROM kline_daily
-          WHERE stock_code = ? AND trade_date ${dateOp} ? AND adjust_type = ''
-          ORDER BY trade_date DESC LIMIT 1
-        `, [stockCode, date]);
+        // 从行情库 kline_daily_raw 获取指定日期或最近前一个交易日的收盘价（边界与持仓查询一致）
+        // 估值固定使用日线收盘价与不复权口径：kline_daily_raw 只存不复权事实行；
+        // 前复权价按最新价缩放，与当时实际持仓股数相乘会把除权跳空计入市值，导致历史市值和区间盈亏虚增
+        const marketDb = this.marketDbOrNull();
+        const closePrice = marketDb
+          ? readRawCloseOnOrBefore(marketDb, stockCode, date, inclusive)
+          : null;
 
-        if (klineResult.length === 0 || klineResult[0].values.length === 0 || klineResult[0].values[0][0] === null) {
-          // 无K线数据
+        if (closePrice === null) {
+          // 无K线数据（或行情库不可用）
           missingKlineStocks.push(stockCode);
-          log.warn(`股票 ${stockCode}(${stockName}) 无不复权K线数据，日期: ${date}`);
+          log.warn(`股票 ${stockCode}(${stockName}) 无可用不复权K线数据，日期: ${date}`);
           continue;
         }
-
-        const closePrice = klineResult[0].values[0][0] as number;
         const marketValue = closePrice * holdingCount;
         totalMarketValue += marketValue;
         totalHoldingCount += holdingCount;
@@ -912,15 +923,12 @@ export class FundService {
           const stockName = row[1] as string;
           const holdingCount = row[2] as number;
 
-          // 获取该股票最新的收盘价（估值固定使用日线与不复权口径，不受图表周期影响）
-          const klineResult = this.db.exec(`
-            SELECT close FROM kline_daily
-            WHERE stock_code = ? AND adjust_type = '' AND close IS NOT NULL
-            ORDER BY trade_date DESC LIMIT 1
-          `, [stockCode]);
+          // 获取该股票最新的收盘价（估值固定使用行情库不复权日线，不受图表周期影响）
+          const marketDb = this.marketDbOrNull();
+          const latestClose = marketDb ? readLatestRawClose(marketDb, stockCode) : null;
 
-          if (klineResult.length > 0 && klineResult[0].values.length > 0) {
-            const closePrice = klineResult[0].values[0][0] as number;
+          if (latestClose !== null) {
+            const closePrice = latestClose;
             // 单只市值保留两位小数，保证明细之和与汇总口径一致
             const marketValue = Number((closePrice * holdingCount).toFixed(2));
             currentHoldingsMarketValue += marketValue;

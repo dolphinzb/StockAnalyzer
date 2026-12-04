@@ -2,7 +2,7 @@
 
 **Capability**: market-suspension-tracking  
 **Status**: Active  
-**Last Updated**: 2026-12-01
+**Last Updated**: 2026-12-04
 
 ## Purpose
 
@@ -63,6 +63,39 @@
 #### Scenario: 停牌覆盖不永久移除任务
 - **WHEN** 某任务被标记为 `suspension_covered` 后该股票复牌
 - **THEN** 系统保留原断点，并在复牌后重新把该股票纳入增量补跑与真实缺口统计
+
+### Requirement: 停牌覆盖任务在所有执行路径上保留断点且不写入数据缺口
+
+系统 MUST 对分类为 `suspension_covered` 的日线任务在所有执行路径上保留原 `last_success_date`：不得因缺口续拉、探针判定、自愈重置或任何调度入口的执行而把断点推进到最新交易日。系统 MUST NOT 向该证券请求行情数据。
+
+当任务缺失尾部 `[nextTradingDay(last_success_date), latestTradeDate]` 已被已确认停牌区间完全覆盖时，系统 MUST NOT 把该区间内被覆盖的交易日写入 `data_quality_issues` 的缺口记录；停牌事实由停牌事件表承载，MUST NOT 以「数据源缺失」或「两源均无」的形式记录。
+
+停复牌数据状态不是 `ok` 时，系统 MUST 保持原有口径：不排除任何任务、按常规语义推进断点并记录缺口。
+
+#### Scenario: 探针确认无更多数据但缺失尾部被停牌覆盖
+
+- **WHEN** 某股票停牌区间为 `[2026-10-13, 未复牌)`，`last_success_date` 为 `2026-10-12`，最新交易日为 `2026-12-04`，缺口续拉未取得任何新 bar
+- **THEN** 系统保留 `last_success_date = 2026-10-12`，不把断点推进到 `2026-12-04`，且不写入 `2026-10-13` 起的缺口记录
+
+#### Scenario: 区间内无任何 bar 且缺失尾部被停牌覆盖
+
+- **WHEN** 某任务的请求区间返回 0 根日线，而其缺失尾部全部落在已确认停牌区间内
+- **THEN** 系统按停牌覆盖处理，保留原断点，不把断点推进到请求终点
+
+#### Scenario: 停牌日不记为数据源缺失
+
+- **WHEN** 某股票自 `2026-09-11` 起连续停牌，缺口续拉在每个交易日都返回空
+- **THEN** `data_quality_issues` 中不出现该停牌区间内标记为「数据源缺失」的 `gap` 记录
+
+#### Scenario: 停复牌数据不可用时按原口径处理
+
+- **WHEN** 停复牌数据状态为 `stale` 或 `unavailable`，某任务虽有停牌事件但缺失尾部无法确认被覆盖
+- **THEN** 系统按原有语义推进断点并记录缺口，不因停牌原因豁免
+
+#### Scenario: 已被误推进的断点恢复
+
+- **WHEN** 某停牌股的 `last_success_date` 已被推进到最新交易日，而库内最后一根日线停在停牌前一日，停牌区间覆盖两者之间的全部交易日
+- **THEN** 系统把该任务的 `last_success_date` 修回最后一根日线日期，该任务重新回到停牌覆盖分类
 
 ### Requirement: 停复牌数据不可用时保守回退
 

@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { KlineFallbackQuote, WatchlistStock } from '../../electron/database';
+import type { WatchlistStock } from '../../electron/database';
+import type { KlineFallbackQuote } from '../../electron/services/marketRepository';
 import type { CachedRealtimeQuote, PriceResult } from '../../electron/services/priceFetcher';
 
 const mocks = vi.hoisted(() => ({
-  getLatestKlineQuotes: vi.fn(),
+  readLatestRawQuotes: vi.fn(),
   getLastTradingDay: vi.fn(),
   send: vi.fn(),
 }));
@@ -29,10 +30,17 @@ vi.mock('electron-log', () => ({
 
 vi.mock('../../electron/database', () => ({
   loadConfig: () => ({}),
-  getLatestKlineQuotes: mocks.getLatestKlineQuotes,
 }));
 
-vi.mock('../../electron/services/klineDownloadService', () => ({
+vi.mock('../../electron/marketDatabase', () => ({
+  getMarketDb: () => ({}) as never,
+}));
+
+vi.mock('../../electron/services/marketRepository', () => ({
+  readLatestRawQuotes: mocks.readLatestRawQuotes,
+}));
+
+vi.mock('../../electron/services/tradingDay', () => ({
   getLastTradingDay: mocks.getLastTradingDay,
 }));
 

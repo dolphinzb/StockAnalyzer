@@ -15,7 +15,6 @@ const emit = defineEmits<{
   edit: [stockId: number];
   delete: [stockId: number];
   toggleMonitor: [stockId: number, enabled: boolean];
-  'download-kline': [stockCode: string];
   'show-kline-chart': [stockCode: string, stockName: string];
   reorder: [orderedIds: number[]];
 }>();
@@ -70,11 +69,6 @@ function handleToggleMonitor(stockId: number, enabled: boolean) {
   emit('toggleMonitor', stockId, enabled);
 }
 
-/** 处理下载K线事件 */
-function handleDownloadKline(stockCode: string) {
-  emit('download-kline', stockCode);
-}
-
 /** 处理股票名称点击，弹出K线图 */
 function handleShowKlineChart(stockCode: string, stockName: string) {
   emit('show-kline-chart', stockCode, stockName);
@@ -106,7 +100,6 @@ function handleShowKlineChart(stockCode: string, stockName: string) {
         @edit="handleEdit"
         @delete="handleDelete"
         @toggle-monitor="handleToggleMonitor"
-        @download-kline="handleDownloadKline"
         @show-kline-chart="handleShowKlineChart"
       />
     </div>

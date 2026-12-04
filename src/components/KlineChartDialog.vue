@@ -6,7 +6,7 @@
  * - 复用 Modal 组件包裹
  * - 顶部显示股票名称和复权方式切换控件（前复权/不复权，默认前复权）
  * - 中间区域放置 Canvas 元素渲染K线图
- * - 底部显示"暂无K线数据，请先下载"空状态提示
+ * - 底部显示"行情库暂无该股票数据，请先在行情数据页完成同步"空状态提示
  * - 弹窗关闭时释放 Canvas 资源
  * - 交易标注悬停显示 tooltip
  * - K线数据悬停显示 tooltip（日期/开高低收/涨跌额/涨跌幅）
@@ -76,12 +76,13 @@ const klineTooltipInfo = ref<KlineTooltipInfo>({
 
 /**
  * 构建空数据提示文案（同时体现周期与复权类型）
+ * 数据来源为行情库，因此提示先完成行情数据同步，而不是自选股下载
  * @param adjust 复权类型
  * @param p K线周期
  */
 function buildEmptyMessage(adjust: '' | 'qfq', p: KlinePeriod): string {
   const adjustLabel = adjust === 'qfq' ? '前复权' : '不复权';
-  return `暂无${KLINE_PERIOD_LABELS[p]}${adjustLabel}数据，请先下载`;
+  return `暂无${KLINE_PERIOD_LABELS[p]}${adjustLabel}数据，请先在行情数据页完成同步`;
 }
 
 /**
@@ -300,7 +301,7 @@ onBeforeUnmount(() => {
         <!-- 空数据/错误状态 -->
         <div v-else-if="isEmpty" class="chart-empty">
           <span v-if="errorMsg" class="error-msg">{{ errorMsg }}</span>
-          <span v-else>暂无K线数据，请先下载</span>
+          <span v-else>行情库暂无该股票数据，请先在行情数据页完成同步</span>
         </div>
 
         <!-- Canvas 渲染区域 -->

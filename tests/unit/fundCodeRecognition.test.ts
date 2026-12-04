@@ -27,7 +27,6 @@ import {
   MIN_FEE,
   TRADE_FEE_RATE,
 } from '../../electron/services/tradeService';
-import { validateSecurityCode } from '../../electron/services/klineDownloadService';
 
 describe('场内基金号段识别', () => {
   it('沪市 5 开头全部识别为基金（含新增 53/55 号段）', () => {
@@ -90,15 +89,4 @@ describe('新增号段的交易费用口径', () => {
   });
 });
 
-describe('自选股下载校验', () => {
-  it('新增号段的场内基金通过校验', () => {
-    expect(() => validateSecurityCode('530000')).not.toThrow();
-    expect(() => validateSecurityCode('551000')).not.toThrow();
-    expect(() => validateSecurityCode('510300')).not.toThrow();
-  });
 
-  it('B 股与非基金代码仍被拒绝', () => {
-    expect(() => validateSecurityCode('900901')).toThrow();
-    expect(() => validateSecurityCode('200011')).toThrow();
-  });
-});

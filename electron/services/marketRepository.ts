@@ -793,6 +793,116 @@ export function readDailyRaw(
   }));
 }
 
+/**
+ * 日 K 回退所需的单股最新一根原始日线
+ *
+ * `kline_daily_raw` 只存不复权事实行，因此不存在复权口径选择，直接使用存储值。
+ */
+export interface KlineFallbackQuote {
+  /** 交易日，YYYY-MM-DD */
+  tradeDate: string;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  close: number | null;
+  changeAmount: number | null;
+  changePercent: number | null;
+}
+
+/**
+ * 批量取给定代码集合中每只股票各自最新一根原始日线，用于实时行情缺失时回退。
+ *
+ * 单条 SQL 完成：先按股票分组取 `MAX(trade_date)`，再联接回 `kline_daily_raw` 取整行。
+ * 每行的 `trade_date` 即该股自身的最新交易日，新鲜度由调用方逐股判定。
+ *
+ * @param stockCodes 股票代码列表（纯数字）
+ * @returns 股票代码 → 最新日线；库中无记录的股票不在 Map 中
+ */
+export function readLatestRawQuotes(
+  db: MarketDatabase,
+  stockCodes: readonly string[]
+): Map<string, KlineFallbackQuote> {
+  const quotes = new Map<string, KlineFallbackQuote>();
+  const codes = Array.from(new Set(stockCodes.filter(code => typeof code === 'string' && code !== '')));
+  if (codes.length === 0) {
+    return quotes;
+  }
+
+  const placeholders = codes.map(() => '?').join(', ');
+  const rows = queryMarketRows(
+    `SELECT r.stock_code, r.trade_date, r.open, r.close, r.high, r.low,
+            r.change_amount, r.change_percent
+     FROM kline_daily_raw r
+     INNER JOIN (
+       SELECT stock_code, MAX(trade_date) AS latest
+       FROM kline_daily_raw
+       WHERE stock_code IN (${placeholders})
+       GROUP BY stock_code
+     ) m ON m.stock_code = r.stock_code AND m.latest = r.trade_date`,
+    codes,
+    db
+  );
+
+  for (const row of rows) {
+    const stockCode = String(row[0] ?? '');
+    if (stockCode === '') {
+      continue;
+    }
+    quotes.set(stockCode, {
+      tradeDate: String(row[1] ?? ''),
+      open: toNumber(row[2]),
+      close: toNumber(row[3]),
+      high: toNumber(row[4]),
+      low: toNumber(row[5]),
+      changeAmount: toNumber(row[6]),
+      changePercent: toNumber(row[7]),
+    });
+  }
+
+  return quotes;
+}
+
+/**
+ * 取某股票不晚于指定日期的最近一条不复权收盘价
+ *
+ * @param stockCode 股票代码（纯数字）
+ * @param date 截止日期 YYYY-MM-DD
+ * @param inclusive 是否包含 `date` 当天（`false` 时严格早于该日，用于期初快照）
+ * @returns 收盘价；无记录或收盘价为 null 时返回 null
+ */
+export function readRawCloseOnOrBefore(
+  db: MarketDatabase,
+  stockCode: string,
+  date: string,
+  inclusive = true
+): number | null {
+  const value = queryMarketValue<number>(
+    `SELECT close FROM kline_daily_raw
+     WHERE stock_code = ? AND trade_date ${inclusive ? '<=' : '<'} ?
+     ORDER BY trade_date DESC LIMIT 1`,
+    [stockCode, date],
+    db
+  );
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * 取某股票最新一条非空不复权收盘价
+ *
+ * @param stockCode 股票代码（纯数字）
+ * @returns 收盘价；无记录时返回 null
+ */
+export function readLatestRawClose(db: MarketDatabase, stockCode: string): number | null {
+  const value = queryMarketValue<number>(
+    `SELECT close FROM kline_daily_raw
+     WHERE stock_code = ? AND close IS NOT NULL
+     ORDER BY trade_date DESC LIMIT 1`,
+    [stockCode],
+    db
+  );
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 /** 读取某股票原始日线的最早/最晚交易日 */
 export function getRawDateRange(
   db: MarketDatabase,
@@ -1743,6 +1853,69 @@ export function listStalledRawDailyTasks(
     db
   );
   return rows.map(row => ({ taskKey: String(row[0]), stockCode: String(row[1]) }));
+}
+
+/** 断点晚于库内最后一根日线的任务（疑似被「无 bar 推进终点」误推进） */
+export interface AdvancedBreakpointTask {
+  taskKey: string;
+  stockCode: string;
+  /** 当前断点 */
+  lastSuccessDate: string;
+  /** 库内该证券最后一根原始日线日期 */
+  lastBarDate: string;
+}
+
+/**
+ * 列出断点晚于库内最后一根原始日线的日线任务
+ *
+ * `last_success_date` 晚于实际最后一根日线，只可能由「区间内无 bar 即把断点推进到终点」产生；
+ * 是否可以被安全修回，需要调用方再用停牌区间二次确认。
+ */
+export function listAdvancedBreakpointTasks(db: MarketDatabase): AdvancedBreakpointTask[] {
+  const rows = queryMarketRows(
+    `SELECT s.task_key, s.stock_code, s.last_success_date,
+            (SELECT MAX(r.trade_date) FROM kline_daily_raw r WHERE r.stock_code = s.stock_code) AS last_bar
+     FROM sync_state s
+     JOIN securities sec ON sec.code = s.stock_code
+     WHERE s.data_kind = 'raw_daily'
+       AND s.status = 'success'
+       AND s.stock_code IS NOT NULL
+       AND s.last_success_date IS NOT NULL
+       AND sec.is_active = 1
+       AND (SELECT MAX(r.trade_date) FROM kline_daily_raw r WHERE r.stock_code = s.stock_code)
+           < s.last_success_date
+     ORDER BY s.last_success_date DESC, s.stock_code`,
+    [],
+    db
+  );
+  return rows
+    .filter(row => row[3] !== null && row[3] !== undefined)
+    .map(row => ({
+      taskKey: String(row[0]),
+      stockCode: String(row[1]),
+      lastSuccessDate: String(row[2]),
+      lastBarDate: String(row[3]),
+    }));
+}
+
+/**
+ * 把任务断点修回指定日期（只允许往回修，不会推进断点）
+ * @returns 受影响行数（0 表示任务不存在或断点已不晚于目标日期）
+ */
+export function repairTaskBreakpoint(
+  db: MarketDatabase,
+  taskKey: string,
+  lastSuccessDate: string,
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  return executeMarket(
+    `UPDATE sync_state
+     SET last_success_date = ?, updated_at = ?
+     WHERE task_key = ? AND data_kind = 'raw_daily'
+       AND last_success_date IS NOT NULL AND last_success_date > ?`,
+    [lastSuccessDate, now, taskKey, lastSuccessDate],
+    db
+  );
 }
 
 /** 读取全部日线任务（增量计划用） */

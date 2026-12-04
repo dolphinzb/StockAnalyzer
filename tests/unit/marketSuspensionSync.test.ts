@@ -15,12 +15,14 @@ vi.mock('electron-log', () => ({
   },
 }));
 
-import { openMarketDatabase, type MarketDatabase } from '../../electron/marketDatabase';
+import { openMarketDatabase, setMarketMeta, type MarketDatabase } from '../../electron/marketDatabase';
 import {
+  getTask,
   insertPendingTasks,
   markTaskSuccess,
   replaceTradingCalendar,
   saveSecurities,
+  setTasksPending,
   type SuspensionEventRow,
 } from '../../electron/services/marketRepository';
 import { createMarketSyncService, type MarketSyncService } from '../../electron/services/marketDataSyncService';
@@ -213,5 +215,86 @@ describe('同步状态接入停牌覆盖', () => {
     expect(status.earliestMissingDate).toBe('2026-11-24');
     expect(status.incrementalTaskCount).toBe(1);
     expect(status.suspensionCoveredTaskCount).toBe(0);
+  });
+});
+
+/** 记录行情请求的假 SDK，用于断言停牌覆盖任务未被调度 */
+function recordingSdk(): { sdk: MarketSdkLike; calls: string[] } {
+  const calls: string[] = [];
+  return {
+    calls,
+    sdk: {
+      async getHistoryKline(symbol) {
+        calls.push(symbol);
+        return [];
+      },
+      async getAShareCodeList() {
+        return [];
+      },
+      async getTradingCalendar() {
+        return CALENDAR;
+      },
+    },
+  };
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 5000): Promise<void> {
+  const startedAt = Date.now();
+  while (!check()) {
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error('waitFor 超时');
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+describe('调度启动前清理停牌覆盖的 pending 任务', () => {
+  it('中断增量续跑不执行停牌覆盖任务，断点保持不变', async () => {
+    seed('2026-11-09');
+    setTasksPending(db, [buildTaskKey('600519', 'raw_daily')], 1);
+    setMarketMeta({ sync_mode: 'incremental' }, db);
+    const recording = recordingSdk();
+
+    service = createMarketSyncService({
+      db,
+      sdk: recording.sdk,
+      fetchText,
+      suspension: suspensionOf([event()], 'ok'),
+      navigator: { fetchDates: async () => [] },
+      now,
+      sleep,
+    });
+
+    const result = await service.start();
+    expect(result.success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    expect(recording.calls).toHaveLength(0);
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.status).toBe('success');
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-09');
+  });
+
+  it('停复牌数据 stale 时不清理，任务照常执行', async () => {
+    seed('2026-11-09');
+    setTasksPending(db, [buildTaskKey('600519', 'raw_daily')], 1);
+    setMarketMeta({ sync_mode: 'incremental' }, db);
+    const recording = recordingSdk();
+
+    service = createMarketSyncService({
+      db,
+      sdk: recording.sdk,
+      fetchText,
+      suspension: suspensionOf([event()], 'stale'),
+      navigator: { fetchDates: async () => [] },
+      now,
+      sleep,
+    });
+
+    const result = await service.start();
+    expect(result.success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    expect(recording.calls.length).toBeGreaterThan(0);
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
   });
 });

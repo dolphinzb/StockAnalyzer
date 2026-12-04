@@ -11,15 +11,7 @@ const props = defineProps<{
   emptyText?: string;
 }>();
 
-/** K 线自动下载汇总日志行，需要突出显示 */
-const KLINE_SUMMARY_PATTERN = /(日线|周线|月线)自动下载完成:\s*共\s*\d+\s*只,\s*成功\s*\d+\s*只,\s*失败\s*\d+\s*只/;
-
-const lines = computed(() =>
-  props.content.split('\n').map((text) => ({
-    text,
-    isKlineSummary: KLINE_SUMMARY_PATTERN.test(text),
-  }))
-);
+const lines = computed(() => props.content.split('\n'));
 </script>
 
 <template>
@@ -39,7 +31,7 @@ const lines = computed(() =>
       <span>{{ emptyText ?? '日志文件为空' }}</span>
     </div>
 
-    <pre v-else class="log-content"><template v-for="(line, index) in lines" :key="index"><span :class="{ 'log-summary': line.isKlineSummary }">{{ line.text }}</span><template v-if="index < lines.length - 1">{{ '\n' }}</template></template></pre>
+    <pre v-else class="log-content"><template v-for="(line, index) in lines" :key="index"><span>{{ line }}</span><template v-if="index < lines.length - 1">{{ '\n' }}</template></template></pre>
   </div>
 </template>
 
@@ -96,11 +88,6 @@ const lines = computed(() =>
   white-space: pre-wrap;
   word-break: break-all;
   user-select: text;
-}
-
-.log-summary {
-  color: var(--text-primary);
-  font-weight: 600;
 }
 
 @keyframes spin {

@@ -4,9 +4,6 @@ import fs from 'fs';
 import { join } from 'path';
 import type {
   AppConfig,
-  KlineBatchDownloadInput,
-  KlineBatchDownloadSummary,
-  KlineDownloadInput,
   KlinePeriod,
   MarketKlineBar,
   MarketKlineQuery,
@@ -18,8 +15,6 @@ import {
   addStock,
   closeDatabase,
   addTradeRecord as dbAddTradeRecord,
-  getChartData as dbGetChartData,
-  getKlineData as dbGetKlineData,
   deleteStock,
   deleteTradeRecord,
   getDb,
@@ -47,6 +42,7 @@ import {
   stopMarketDataSync
 } from './services/marketDataSyncService';
 import { readMarketKline, searchSecurities } from './services/marketRepository';
+import { readWatchlistKline } from './services/watchlistKline';
 import {
   setBackupFailureNotifier,
   startBackupScheduler,
@@ -61,14 +57,6 @@ import {
   getAllHistoricalTrades,
   getCycleDetails
 } from './services/historicalTradeService';
-import {
-  downloadBatch,
-  downloadKline,
-  runStartupCatchUp,
-  startKlineDownloadScheduler,
-  stopKlineDownloadScheduler,
-  validateDownloadInput
-} from './services/klineDownloadService';
 import {
   fetchStockName,
   fetchStockPrices,
@@ -996,119 +984,6 @@ function assertKlinePeriod(period: unknown, required = false): KlinePeriod {
   return period as KlinePeriod;
 }
 
-/** 周期数组归一化的固定顺序：日线 → 周线 → 月线（与界面展示顺序一致） */
-const KLINE_PERIOD_ORDER: KlinePeriod[] = ['d', 'w', 'm'];
-
-/**
- * 校验并归一化K线周期数组入参
- * - 缺省 → 按日线处理
- * - 空数组、非数组、含白名单外元素 → INVALID_PERIOD（空数组视为「未选择周期」，不静默兜底）
- * - 合法输入按 日线 → 周线 → 月线 去重排序，执行顺序与勾选顺序无关
- * @param periods 原始入参
- * @returns 归一化后的周期数组
- * @throws INVALID_PERIOD 周期缺失或非法
- */
-function assertKlinePeriods(periods: unknown): KlinePeriod[] {
-  if (periods === undefined || periods === null) {
-    return ['d'];
-  }
-  if (!Array.isArray(periods)) {
-    throw new Error(`INVALID_PERIOD: 周期参数必须为数组，收到 ${String(periods)}`);
-  }
-  if (periods.length === 0) {
-    throw new Error('INVALID_PERIOD: 请至少选择一个K线周期');
-  }
-
-  for (const period of periods) {
-    if (typeof period !== 'string' || !VALID_KLINE_PERIODS.has(period)) {
-      throw new Error(`INVALID_PERIOD: 不支持的K线周期 ${String(period)}`);
-    }
-  }
-
-  const unique = new Set(periods as string[]);
-  return KLINE_PERIOD_ORDER.filter(period => unique.has(period));
-}
-
-/**
- * 下载K线数据（T116-T117：接收adjustTypes参数）
- */
-ipcMain.handle('kline:download', async (_event, input: KlineDownloadInput) => {
-  log.info('IPC: kline:download', JSON.stringify(input));
-  try {
-    validateDownloadInput(input.stockCode, input.startDate, input.endDate);
-    // T116a：验证adjustTypes不能为空数组
-    if (input.adjustTypes && input.adjustTypes.length === 0) {
-      throw new Error('请至少选择一种复权类型');
-    }
-    // 周期缺省按日线处理；空数组与非法值直接拒绝
-    const periods = assertKlinePeriods(input.periods);
-    return await downloadKline(input.stockCode, input.startDate, input.endDate, input.adjustTypes, periods);
-  } catch (error) {
-    log.error('IPC kline:download error:', error);
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : '未知错误',
-    };
-  }
-});
-
-/**
- * 批量下载多只股票的K线数据（主进程串行执行，逐只推送进度）
- */
-handleValidated('kline:download-batch', SCHEMAS.klineDownloadBatch, async (_event, input: KlineBatchDownloadInput) => {
-  log.info('IPC: kline:download-batch', JSON.stringify({
-    stockCodes: input.stockCodes,
-    startDate: input.startDate,
-    endDate: input.endDate,
-    adjustTypes: input.adjustTypes,
-    periods: input.periods,
-  }));
-
-  try {
-    // 批量下载的股票均来自自选股，从数据库补齐名称用于进度展示
-    const nameMap = new Map(getWatchlist().map(stock => [stock.stockCode, stock.stockName]));
-    const stocks = input.stockCodes.map(stockCode => ({
-      stockCode,
-      stockName: nameMap.get(stockCode) ?? '',
-    }));
-
-    // 周期数组缺省按日线；空数组与非法值在入口拒绝（按 日→周→月 归一化）
-    const periods = assertKlinePeriods(input.periods);
-
-    return await downloadBatch(
-      stocks,
-      input.startDate,
-      input.endDate,
-      input.adjustTypes ?? ['', 'qfq'],
-      periods,
-      {
-        retry: true,
-        onProgress: payload => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('kline:batch-progress', payload);
-          }
-        },
-      }
-    );
-  } catch (error) {
-    log.error('IPC kline:download-batch error:', error);
-    const rawMessage = error instanceof Error ? error.message : '未知错误';
-    // 互斥错误转换为用户可读提示，其余错误原样返回（含参数校验前缀）
-    const errorMessage = rawMessage.startsWith('BATCH_DOWNLOAD_IN_PROGRESS')
-      ? '已有批量下载任务正在进行中，请稍后再试'
-      : rawMessage;
-    const failedSummary: KlineBatchDownloadSummary = {
-      success: false,
-      total: 0,
-      successCount: 0,
-      failedCount: 0,
-      results: [],
-      error: errorMessage,
-    };
-    return failedSummary;
-  }
-});
-
 // ==================== 行情库（market_data.db）IPC Handlers ====================
 
 /**
@@ -1263,28 +1138,14 @@ handleValidated(
 );
 
 /**
- * 获取K线数据
- */
-ipcMain.handle('kline:get-data', async (_event, stockCode: string, period: KlinePeriod, startDate?: string, endDate?: string) => {
-  log.debug('IPC: kline:get-data', stockCode, period, startDate, endDate);
-  try {
-    const normalizedPeriod = assertKlinePeriod(period);
-    return dbGetKlineData(stockCode, normalizedPeriod, startDate, endDate);
-  } catch (error) {
-    log.error('IPC kline:get-data error:', error);
-    throw error;
-  }
-});
-
-/**
  * 获取K线图展示数据（支持周期与前复权/不复权）
- * 周期为必填参数：缺省不兜底为日线，避免静默查错表
+ * 数据来源为行情库 market_data.db；周期为必填参数，缺省不兜底为日线
  */
 ipcMain.handle('kline:get-chart-data', async (_event, stockCode: string, adjustType: '' | 'qfq', period?: KlinePeriod) => {
   log.info('IPC: kline:get-chart-data', stockCode, adjustType, period);
   try {
     const normalizedPeriod = assertKlinePeriod(period, true);
-    return dbGetChartData(stockCode, adjustType, normalizedPeriod);
+    return readWatchlistKline(stockCode, adjustType === 'qfq' ? 'qfq' : '', normalizedPeriod);
   } catch (error) {
     log.error('IPC kline:get-chart-data error:', error);
     throw error;
@@ -1373,9 +1234,6 @@ app.whenReady().then(async () => {
     }
   });
   startBackupScheduler(); // 启动数据库备份调度器
-  startKlineDownloadScheduler(); // 启动K线数据自动下载调度器
-  // 已过每日计划时刻（15:10）时补跑当日未完成的 K 线；不阻塞窗口显示
-  void runStartupCatchUp();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -1398,7 +1256,6 @@ app.on('before-quit', () => {
   isQuitting = true;
   stopScheduler();
   stopBackupScheduler(); // 停止数据库备份调度器
-  stopKlineDownloadScheduler(); // 停止K线数据自动下载调度器
   stopLogCleanupTimer(); // 停止日志清理定时器
   stopMarketDataSync(); // 停止行情库同步调度
   closeDatabase();

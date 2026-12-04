@@ -85,9 +85,10 @@
 │   │   ├── fundService.ts           # 资金明细与盈亏统计
 │   │   ├── gridService.ts           # 网格策略计算
 │   │   ├── historicalTradeService.ts # 历史开仓周期
-│   │   ├── klineDownloadService.ts  # K 线下载与自动增量调度
 │   │   ├── logService.ts            # 按日日志、保留窗口、迁移
 │   │   ├── priceFetcher.ts          # 行情轮询与指数数据
+│   │   ├── tradingDay.ts            # 交易日判定（日历取自行情库）
+│   │   ├── watchlistKline.ts        # 自选股 K 线（读行情库并适配为 KlineData）
 │   │   └── tradeService.ts          # 交易记账与手续费
 │   ├── index.ts                 # 主进程入口（窗口/托盘/IPC/调度）
 │   ├── database.ts              # SQLite 访问、事务、迁移前备份

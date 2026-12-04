@@ -232,6 +232,10 @@ interface FakeBatchSdk extends FakeSdk {
 function makeBatchSdk(
   options: {
     failBatch?: boolean;
+    /** 前 N 次批量请求失败，之后成功；用于验证有限重试 */
+    failBatchTimes?: number;
+    /** 自定义批量失败错误（如 HTTP 404 / 解析异常） */
+    batchError?: Error;
     emptyBatch?: boolean;
     omitSymbols?: string[];
     failAllKlines?: boolean;
@@ -248,8 +252,9 @@ function makeBatchSdk(
         endDate: request.endDate,
         at: clock,
       });
-      if (options.failBatch) {
-        throw new Error('模拟批量请求失败');
+      const failTimes = options.failBatchTimes ?? 0;
+      if (options.failBatch || batchRequests.length <= failTimes) {
+        throw options.batchError ?? new Error('模拟批量请求失败');
       }
       const result = new Map<string, MarketKlineItem[]>();
       if (options.emptyBatch) {
@@ -1544,7 +1549,7 @@ describe('手动增量补跑', () => {
     expect(getTask(db, buildTaskKey('000001', 'raw_daily'))?.status).toBe('success');
   });
 
-  it('批次失败后回退单股请求', async () => {
+  it('批次重试耗尽后回退单股请求', async () => {
     seedIncrementalDb({ '600519': '2026-11-17', '000001': '2026-11-17' });
     const fake = makeBatchSdk({ failBatch: true });
     service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
@@ -1552,9 +1557,91 @@ describe('手动增量补跑', () => {
     expect((await service.incremental()).success).toBe(true);
     await waitFor(() => !service?.isRunning());
 
-    expect(fake.batchRequests).toHaveLength(1);
+    // 初始请求 + 3 次重试 = 4 次批量请求，之后才回退单股
+    expect(fake.batchRequests).toHaveLength(4);
     expect(fake.requests).toHaveLength(2);
     expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.status).toBe('success');
+  });
+
+  it('批量首次失败后重试成功则写入缓存，不回退单股', async () => {
+    seedIncrementalDb({ '600519': '2026-11-17', '000001': '2026-11-17' });
+    const fake = makeBatchSdk({ failBatchTimes: 1 });
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep, random: () => 0 });
+
+    expect((await service.incremental()).success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    expect(fake.batchRequests).toHaveLength(2);
+    expect(fake.requests).toHaveLength(0);
+    for (const code of ['600519', '000001']) {
+      expect(getTask(db, buildTaskKey(code, 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+    }
+  });
+
+  it('批量重试按 1s/2s/4s 递增退避，并计入限速最小间隔', async () => {
+    seedIncrementalDb({ '600519': '2026-11-17', '000001': '2026-11-17' });
+    const fake = makeBatchSdk({ failBatch: true });
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep, random: () => 0 });
+
+    expect((await service.incremental()).success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    expect(fake.batchRequests).toHaveLength(4);
+    // 抖动固定为 0 时三次退避为 1000/2000/4000ms，远大于限速的 333ms
+    const gaps = fake.batchRequests.slice(1).map((request, index) => request.at - fake.batchRequests[index].at);
+    expect(gaps[0]).toBe(1000);
+    expect(gaps[1]).toBe(2000);
+    expect(gaps[2]).toBe(4000);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(333);
+  });
+
+  it('HTTP 404 错误同样触发批量重试', async () => {
+    seedIncrementalDb({ '600519': '2026-11-17', '000001': '2026-11-17' });
+    const notFound = makeBatchSdk({ failBatchTimes: 1, batchError: new Error('HTTP 404 Not Found') });
+    service = createMarketSyncService({ db, sdk: notFound.sdk, fetchText, now, sleep, random: () => 0 });
+
+    expect((await service.incremental()).success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    expect(notFound.batchRequests).toHaveLength(2);
+    expect(notFound.requests).toHaveLength(0);
+  });
+
+  it('响应解析异常同样触发批量重试', async () => {
+    seedIncrementalDb({ '600519': '2026-11-17', '000001': '2026-11-17' });
+    const parseError = makeBatchSdk({ failBatchTimes: 1, batchError: new Error('搜狐历史数据响应不是数组') });
+    service = createMarketSyncService({ db, sdk: parseError.sdk, fetchText, now, sleep, random: () => 0 });
+
+    expect((await service.incremental()).success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    expect(parseError.batchRequests).toHaveLength(2);
+    expect(parseError.requests).toHaveLength(0);
+  });
+
+  it('退避等待期间收到停止信号则放弃剩余重试与后续批次', async () => {
+    seedIncrementalDb({ '600519': '2026-11-17', '000001': '2026-11-17' });
+    const fake = makeBatchSdk({ failBatch: true });
+    let stoppingService: MarketSyncService | null = null;
+    const stopMidRetry = async (ms: number): Promise<void> => {
+      // 第一次退避 sleep 时触发停止，之后不再发起重试或后续批次
+      stoppingService?.stop();
+      await sleep(ms);
+    };
+    stoppingService = createMarketSyncService({
+      db,
+      sdk: fake.sdk,
+      fetchText,
+      now,
+      sleep: stopMidRetry,
+      random: () => 0,
+    });
+    service = stoppingService;
+
+    expect((await service.incremental()).success).toBe(true);
+
+    expect(fake.batchRequests).toHaveLength(1);
+    expect(fake.requests).toHaveLength(0);
   });
 
   it('缺失代码不失败整批，按无数据推进断点', async () => {

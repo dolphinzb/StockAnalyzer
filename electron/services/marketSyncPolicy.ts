@@ -45,6 +45,8 @@ export const DEFAULT_REQUEST_INTERVAL_MS = 333;
 export const SOHU_BATCH_SIZE = 50;
 /** 搜狐批量预取代码级开关；关闭后增量更新回退为逐股请求 */
 export const SOHU_BATCH_ENABLED = true;
+/** 搜狐批量预取：最多自动重试 3 次（初始请求 + 3 次重试 = 最多 4 次请求） */
+export const SOHU_BATCH_MAX_RETRIES = 3;
 
 /**
  * 并发数归一化：非法值回落默认值，超过上限收敛到上限

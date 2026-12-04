@@ -102,6 +102,7 @@ import {
   previousTradingDay,
   runWorkerPool,
   SOHU_BATCH_ENABLED,
+  SOHU_BATCH_MAX_RETRIES,
   buildSohuBatchPlans,
   ymdToIso,
   type RateLimiter,
@@ -747,8 +748,9 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   /**
    * 增量启动前批量预取真实缺口证券的原始日线。
    *
-   * 批次失败只记录日志并保持缓存为空，由各任务的单股请求兜底；
-   * 不在这里复制重试/失败状态逻辑。
+   * 批次失败后按固定的 3 次上限做退避重试（复用 computeNextRetryAt），
+   * 重试耗尽或收到停止信号时保持缓存为空，由各任务的单股请求兜底；
+   * 不在这里复制任务状态/失败判定逻辑。
    */
   const prefetchIncrementalBars = async (
     latestTradeDate: string,
@@ -788,25 +790,62 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         continue;
       }
 
-      try {
-        const bySymbol = await limited(() =>
-          getHistoryKlines(symbols, {
-            period: 'daily',
-            adjust: '',
-            startDate: isoToYmd(plan.requestStartDate),
-            endDate: isoToYmd(plan.endDate),
-          })
-        );
-        for (const symbol of symbols) {
-          runDailyBarCache.set(
-            symbol,
-            toDailyBars(bySymbol.get(symbol) ?? [], plan.requestStartDate, plan.endDate)
-          );
+      let lastError: unknown;
+      let succeeded = false;
+      for (let attempt = 0; attempt <= SOHU_BATCH_MAX_RETRIES; attempt += 1) {
+        if (stopped) {
+          break;
         }
-      } catch (error) {
+        try {
+          const bySymbol = await limited(() =>
+            getHistoryKlines(symbols, {
+              period: 'daily',
+              adjust: '',
+              startDate: isoToYmd(plan.requestStartDate),
+              endDate: isoToYmd(plan.endDate),
+            })
+          );
+          for (const symbol of symbols) {
+            runDailyBarCache.set(
+              symbol,
+              toDailyBars(bySymbol.get(symbol) ?? [], plan.requestStartDate, plan.endDate)
+            );
+          }
+          succeeded = true;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (stopped || attempt >= SOHU_BATCH_MAX_RETRIES) {
+            break;
+          }
+          const retryAt = computeNextRetryAt({
+            retryCount: attempt + 1,
+            now: now(),
+            retryAfterMs: extractRetryAfterMs(error),
+            random,
+          });
+          const waitMs = Math.max(0, retryAt - now());
+          log.warn(
+            `搜狐批量日线预取失败（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}），第 ${
+              attempt + 1
+            } 次重试将在 ${Math.round(waitMs / 1000)}s 后开始: ${describeSyncError(error)}`
+          );
+          while (!stopped) {
+            const remaining = retryAt - now();
+            if (remaining <= 0) {
+              break;
+            }
+            await sleep(Math.min(remaining, 500));
+          }
+        }
+      }
+      if (!succeeded && lastError !== undefined) {
         log.warn(
-          `搜狐批量日线预取失败（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}），回退单股: ${describeSyncError(error)}`
+          `搜狐批量日线预取失败（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}），回退单股: ${describeSyncError(lastError)}`
         );
+      }
+      if (stopped) {
+        return;
       }
     }
     if (plans.length > 0) {
@@ -892,7 +931,10 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     let probes = 0;
     let cursor = firstStart;
     const calendar = getCalendar();
-    const todayIso = localTodayIso(now());
+    const current = now();
+    const todayIso = localTodayIso(current);
+    // 17:00 前当天日线尚未发布，游标顶到当天时不再发起单日请求
+    const beforePublishCutoff = current < new Date(`${todayIso}T17:00:00`).getTime();
     // 退市证券不续拉：仍按原有「一次请求」语义处理
     const resumeEnabled = security.isActive;
 
@@ -926,6 +968,10 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         break;
       }
       if (cursor > endDate) {
+        break;
+      }
+      // 17:00 前当天日线尚未发布：游标顶到当天时直接结束，不发单日请求、不记缺口
+      if (cursor >= endDate && endDate >= todayIso && beforePublishCutoff) {
         break;
       }
       if (requests >= GAP_RESUME_MAX_REQUESTS) {

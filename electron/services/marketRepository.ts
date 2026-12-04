@@ -1855,6 +1855,69 @@ export function listStalledRawDailyTasks(
   return rows.map(row => ({ taskKey: String(row[0]), stockCode: String(row[1]) }));
 }
 
+/** 断点晚于库内最后一根日线的任务（疑似被「无 bar 推进终点」误推进） */
+export interface AdvancedBreakpointTask {
+  taskKey: string;
+  stockCode: string;
+  /** 当前断点 */
+  lastSuccessDate: string;
+  /** 库内该证券最后一根原始日线日期 */
+  lastBarDate: string;
+}
+
+/**
+ * 列出断点晚于库内最后一根原始日线的日线任务
+ *
+ * `last_success_date` 晚于实际最后一根日线，只可能由「区间内无 bar 即把断点推进到终点」产生；
+ * 是否可以被安全修回，需要调用方再用停牌区间二次确认。
+ */
+export function listAdvancedBreakpointTasks(db: MarketDatabase): AdvancedBreakpointTask[] {
+  const rows = queryMarketRows(
+    `SELECT s.task_key, s.stock_code, s.last_success_date,
+            (SELECT MAX(r.trade_date) FROM kline_daily_raw r WHERE r.stock_code = s.stock_code) AS last_bar
+     FROM sync_state s
+     JOIN securities sec ON sec.code = s.stock_code
+     WHERE s.data_kind = 'raw_daily'
+       AND s.status = 'success'
+       AND s.stock_code IS NOT NULL
+       AND s.last_success_date IS NOT NULL
+       AND sec.is_active = 1
+       AND (SELECT MAX(r.trade_date) FROM kline_daily_raw r WHERE r.stock_code = s.stock_code)
+           < s.last_success_date
+     ORDER BY s.last_success_date DESC, s.stock_code`,
+    [],
+    db
+  );
+  return rows
+    .filter(row => row[3] !== null && row[3] !== undefined)
+    .map(row => ({
+      taskKey: String(row[0]),
+      stockCode: String(row[1]),
+      lastSuccessDate: String(row[2]),
+      lastBarDate: String(row[3]),
+    }));
+}
+
+/**
+ * 把任务断点修回指定日期（只允许往回修，不会推进断点）
+ * @returns 受影响行数（0 表示任务不存在或断点已不晚于目标日期）
+ */
+export function repairTaskBreakpoint(
+  db: MarketDatabase,
+  taskKey: string,
+  lastSuccessDate: string,
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  return executeMarket(
+    `UPDATE sync_state
+     SET last_success_date = ?, updated_at = ?
+     WHERE task_key = ? AND data_kind = 'raw_daily'
+       AND last_success_date IS NOT NULL AND last_success_date > ?`,
+    [lastSuccessDate, now, taskKey, lastSuccessDate],
+    db
+  );
+}
+
 /** 读取全部日线任务（增量计划用） */
 export function listDailyTasks(
   db: MarketDatabase

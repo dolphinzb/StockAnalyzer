@@ -38,7 +38,9 @@ import {
   saveSecurities,
   setTasksPending,
   upsertDailyRaw,
+  type SuspensionEventRow,
 } from '../../electron/services/marketRepository';
+import type { MarketSuspensionService } from '../../electron/services/marketSuspensionService';
 import {
   buildEastmoneyKlineUrl,
   parseEastmoneyKlineDates,
@@ -653,5 +655,269 @@ describe('断点停滞自愈', () => {
     });
 
     expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.status).toBe('success');
+  });
+});
+
+/** 构造原始日线行（测试用，字段齐全） */
+function rawBar(tradeDate: string): {
+  tradeDate: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  amount: number;
+  turnoverRate: number;
+} {
+  return {
+    tradeDate,
+    open: 1,
+    high: 1,
+    low: 1,
+    close: 1,
+    volume: 1,
+    amount: 1,
+    turnoverRate: 0,
+  };
+}
+
+function suspensionEvent(stockCode: string, suspendDate: string): SuspensionEventRow {
+  return {
+    stockCode,
+    suspendDate,
+    expectedResumeDate: null,
+    actualResumeDate: null,
+    reason: '测试停牌',
+    source: 'test',
+    sourceUpdatedAt: null,
+    fetchedAt: 1,
+    updatedAt: 1,
+  };
+}
+
+function suspensionService(
+  events: SuspensionEventRow[],
+  dataState: 'ok' | 'stale' | 'unavailable'
+): MarketSuspensionService {
+  const updatedAt = dataState === 'ok' ? '2026-11-25T10:00:00.000Z' : null;
+  return {
+    refresh: vi.fn(async () => ({ success: true })),
+    getStatus: () => ({
+      latestTradeDate: '2026-11-24',
+      suspendedCount: 0,
+      newlySuspendedCount: 0,
+      resumedCount: 0,
+      suspended: [],
+      resumed: [],
+      dataState,
+      updatedAt,
+    }),
+    getSnapshot: () => ({ events, dataState, updatedAt }),
+    isRefreshing: () => false,
+  };
+}
+
+/** 预置一只成功任务：写入最后一根日线、因子，断点可晚于最后一根日线 */
+function seedTaskWithLastBar(
+  lastSuccessDate: string,
+  lastBarDate: string,
+  factors: { tradeDate: string; qfqFactor: number; hfqFactor: number }[] = [
+    { tradeDate: lastBarDate, qfqFactor: 1, hfqFactor: 1 },
+  ]
+): void {
+  seedSecurity('160618');
+  upsertDailyRaw(db, '160618', [rawBar(lastBarDate)], 'test');
+  replaceAdjustFactors(db, '160618', factors);
+  insertPendingTasks(db, [{ stockCode: '160618', dataKind: 'raw_daily' }], 1);
+  markTaskSuccess(db, buildTaskKey('160618', 'raw_daily'), lastSuccessDate, 1);
+}
+
+describe('停牌覆盖的缺口续拉守卫', () => {
+  it('停牌覆盖缺失尾部时保留断点，且不把停牌日写成缺口', async () => {
+    seedTaskWithLastBar('2026-11-17', '2026-11-17');
+    // 模拟中断后遗留的 pending：全量回填不跳过覆盖任务，由断点守卫保证不推进
+    setTasksPending(db, [buildTaskKey('160618', 'raw_daily')], 1);
+    setMarketMeta({ sync_mode: 'full' }, db);
+
+    const { sdk } = makeSdk(new Set(['2026-11-17']));
+    service = createMarketSyncService({
+      db,
+      sdk,
+      suspension: suspensionService([suspensionEvent('160618', '2026-11-18')], 'ok'),
+      navigator: {
+        fetchDates: async (_security, start) =>
+          start <= '2026-11-17' ? ['2026-11-17'] : [],
+      },
+      fetchText: async () => '',
+      now: fixedNow,
+      sleep: async () => undefined,
+    });
+
+    await service.start();
+    await waitFor(() => !service?.isRunning());
+
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-17');
+    const gapDates = queryMarketRows(
+      "SELECT trade_date FROM data_quality_issues WHERE stock_code = '160618' AND issue_type = 'gap'",
+      [],
+      db
+    ).map(row => String(row[0]));
+    expect(gapDates).not.toContain('2026-11-18');
+    expect(gapDates).not.toContain('2026-11-24');
+  });
+
+  it('缺失尾部未被停牌覆盖时仍推进到最新交易日', async () => {
+    seedTaskWithLastBar('2026-11-17', '2026-11-17');
+    setTasksPending(db, [buildTaskKey('160618', 'raw_daily')], 1);
+    setMarketMeta({ sync_mode: 'full' }, db);
+
+    const { sdk } = makeSdk(new Set(['2026-11-17']));
+    service = createMarketSyncService({
+      db,
+      sdk,
+      suspension: suspensionService([], 'ok'),
+      navigator: {
+        fetchDates: async (_security, start) =>
+          start <= '2026-11-17' ? ['2026-11-17'] : [],
+      },
+      fetchText: async () => '',
+      now: fixedNow,
+      sleep: async () => undefined,
+    });
+
+    await service.start();
+    await waitFor(() => !service?.isRunning());
+
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+  });
+
+  it('停复牌数据 stale 时不豁免，断点照常推进', async () => {
+    seedTaskWithLastBar('2026-11-17', '2026-11-17');
+    setTasksPending(db, [buildTaskKey('160618', 'raw_daily')], 1);
+    setMarketMeta({ sync_mode: 'full' }, db);
+
+    const { sdk } = makeSdk(new Set(['2026-11-17']));
+    service = createMarketSyncService({
+      db,
+      sdk,
+      suspension: suspensionService([suspensionEvent('160618', '2026-11-18')], 'stale'),
+      navigator: {
+        fetchDates: async (_security, start) =>
+          start <= '2026-11-17' ? ['2026-11-17'] : [],
+      },
+      fetchText: async () => '',
+      now: fixedNow,
+      sleep: async () => undefined,
+    });
+
+    await service.start();
+    await waitFor(() => !service?.isRunning());
+
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+  });
+});
+
+describe('断点停滞自愈排除停牌覆盖任务', () => {
+  it('停牌覆盖的停滞任务保持 success，不被重置为 pending', () => {
+    seedTaskWithLastBar('2017-01-03', '2017-01-03');
+    service = createMarketSyncService({
+      db,
+      sdk: makeSdk(new Set(['2017-01-03'])).sdk,
+      suspension: suspensionService([suspensionEvent('160618', '2017-01-04')], 'ok'),
+      navigator: { fetchDates: async () => [] },
+      fetchText: async () => '',
+      now: fixedNow,
+      sleep: async () => undefined,
+    });
+
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.status).toBe('success');
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2017-01-03');
+  });
+
+  it('停复牌数据不可用时仍按原口径重置为 pending', () => {
+    seedTaskWithLastBar('2017-01-03', '2017-01-03');
+    service = createMarketSyncService({
+      db,
+      sdk: makeSdk(new Set(['2017-01-03'])).sdk,
+      suspension: suspensionService([suspensionEvent('160618', '2017-01-04')], 'stale'),
+      navigator: { fetchDates: async () => [] },
+      fetchText: async () => '',
+      now: fixedNow,
+      sleep: async () => undefined,
+    });
+
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.status).toBe('pending');
+  });
+});
+
+describe('停牌误推进断点自动修复', () => {
+  it('把断点修回最后一根日线，且保留历史缺口记录', () => {
+    seedTaskWithLastBar('2026-11-24', '2017-01-03');
+    insertQualityIssues(db, [
+      {
+        stockCode: '160618',
+        tradeDate: '2017-01-04',
+        issueType: 'gap',
+        detail: '数据源缺失：本地交易日历有该交易日，搜狐未返回',
+      },
+    ]);
+    const gapsBefore = countQualityIssues(db, 'gap');
+
+    service = createMarketSyncService({
+      db,
+      sdk: makeSdk(new Set(['2017-01-03'])).sdk,
+      suspension: suspensionService([suspensionEvent('160618', '2017-01-04')], 'ok'),
+      navigator: { fetchDates: async () => [] },
+      fetchText: async () => '',
+      now: fixedNow,
+      sleep: async () => undefined,
+    });
+
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2017-01-03');
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.status).toBe('success');
+    expect(countQualityIssues(db, 'gap')).toBe(gapsBefore);
+
+    // 幂等：再次启动不产生二次修改
+    service.stop();
+    service = createMarketSyncService({
+      db,
+      sdk: makeSdk(new Set(['2017-01-03'])).sdk,
+      suspension: suspensionService([suspensionEvent('160618', '2017-01-04')], 'ok'),
+      navigator: { fetchDates: async () => [] },
+      fetchText: async () => '',
+      now: fixedNow,
+      sleep: async () => undefined,
+    });
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2017-01-03');
+  });
+
+  it('断点晚于最后一根日线但无停牌覆盖时不修复', () => {
+    seedTaskWithLastBar('2026-11-24', '2026-11-23');
+    service = createMarketSyncService({
+      db,
+      sdk: makeSdk(new Set(['2026-11-23'])).sdk,
+      suspension: suspensionService([], 'ok'),
+      navigator: { fetchDates: async () => [] },
+      fetchText: async () => '',
+      now: fixedNow,
+      sleep: async () => undefined,
+    });
+
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+  });
+
+  it('停复牌数据不可用时不做修复', () => {
+    seedTaskWithLastBar('2026-11-24', '2026-11-23');
+    service = createMarketSyncService({
+      db,
+      sdk: makeSdk(new Set(['2026-11-23'])).sdk,
+      suspension: suspensionService([suspensionEvent('160618', '2026-11-24')], 'stale'),
+      navigator: { fetchDates: async () => [] },
+      fetchText: async () => '',
+      now: fixedNow,
+      sleep: async () => undefined,
+    });
+
+    expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
   });
 });

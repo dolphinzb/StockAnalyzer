@@ -36,6 +36,7 @@ import {
   insertPendingTasks,
   insertQualityIssues,
   lastFailedError,
+  listAdvancedBreakpointTasks,
   listFailedTasks,
   listSecurities,
   listStalledRawDailyTasks,
@@ -50,6 +51,7 @@ import {
   readDailyRaw,
   readLatestAdjustFactor,
   rebuildDerivedPeriods,
+  repairTaskBreakpoint,
   replaceAdjustFactors,
   resetFailedTasks,
   resetInterruptedTasks,
@@ -125,6 +127,12 @@ import {
   type SuspensionSnapshotView,
 } from './marketSuspensionService';
 import { createEastmoneySuspensionProvider } from './marketSuspensionProvider';
+import {
+  buildSuspensionIntervals,
+  isTailCovered,
+  type SuspensionInterval,
+  type SuspensionIntervalSource,
+} from './marketSuspensionPolicy';
 
 /** 原始日线数据源标识 */
 export const DAILY_RAW_SOURCE = 'sohu_hisHq';
@@ -534,6 +542,20 @@ export function toDailyBars(
 }
 
 /**
+ * 判断某交易日是否落在停牌区间内
+ * @param intervals 该证券已合并、升序且无重叠的停牌区间
+ */
+export function isDateInSuspension(
+  intervals: readonly SuspensionInterval[],
+  date: string
+): boolean {
+  return intervals.some(
+    interval =>
+      interval.start <= date && (interval.end === null || interval.end > date)
+  );
+}
+
+/**
  * 创建行情库同步服务
  */
 export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService {
@@ -671,12 +693,149 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   const getLatestTradeDate = (): string | null =>
     latestTradingDay(getCalendar(), localTodayIso(now()));
 
+  /** 单次 run 内的停牌区间缓存；数据状态 / 快照时间 / 事件修订变化时失效 */
+  let suspensionIntervalsCache: {
+    key: string;
+    intervalsByCode: Map<string, SuspensionInterval[]>;
+  } | null = null;
+
+  /**
+   * 读取停牌区间（按证券合并）
+   *
+   * 停复牌数据状态不是 `ok` 时返回空表，调用方自动退化为「不排除任何任务」。
+   */
+  const getSuspensionIntervals = (
+    latestTradeDate: string
+  ): Map<string, SuspensionInterval[]> => {
+    const snapshot = getSuspensionSnapshot(latestTradeDate);
+    if (snapshot.dataState !== 'ok') {
+      return new Map();
+    }
+    const key = `${snapshot.dataState}:${snapshot.updatedAt ?? ''}:${getSuspensionEventsRevision(db)}`;
+    if (suspensionIntervalsCache !== null && suspensionIntervalsCache.key === key) {
+      return suspensionIntervalsCache.intervalsByCode;
+    }
+    const sources: SuspensionIntervalSource[] = snapshot.events.map(event => ({
+      stockCode: event.stockCode,
+      suspendDate: event.suspendDate,
+      actualResumeDate: event.actualResumeDate,
+    }));
+    const intervalsByCode = buildSuspensionIntervals(sources);
+    suspensionIntervalsCache = { key, intervalsByCode };
+    return intervalsByCode;
+  };
+
+  /**
+   * 判断任务缺失尾部 `[nextTradingDay(last_success_date), endDate]` 是否全部被停牌区间覆盖
+   *
+   * 以 `last_success_date`（而非下载起点）为基准，保证全量回填与增量补跑口径一致。
+   */
+  const suspensionCoversGap = (
+    stockCode: string | null,
+    lastSuccessDate: string | null,
+    endDate: string
+  ): boolean => {
+    if (!stockCode || !lastSuccessDate) {
+      return false;
+    }
+    const snapshot = getSuspensionSnapshot(endDate);
+    if (snapshot.dataState !== 'ok') {
+      return false;
+    }
+    const firstMissingDate = nextTradingDay(getCalendar(), lastSuccessDate);
+    if (!firstMissingDate || firstMissingDate > endDate) {
+      return false;
+    }
+    const intervals = getSuspensionIntervals(endDate).get(stockCode);
+    if (!intervals || intervals.length === 0) {
+      return false;
+    }
+    return isTailCovered(intervals, firstMissingDate, endDate);
+  };
+
+  /**
+   * 修复被「无 bar 即推进到终点」误推进的断点
+   *
+   * 只处理 `last_success_date` 晚于库内最后一根日线、且两者之间的交易日全部被已确认
+   * 停牌区间覆盖的在市证券；把断点修回最后一根日线日期，幂等且不触碰缺口记录。
+   * @returns 被修复的任务数
+   */
+  const repairSuspensionAdvancedBreakpoints = (): number => {
+    try {
+      const latest = getLatestTradeDate();
+      if (!latest) {
+        return 0;
+      }
+      const snapshot = getSuspensionSnapshot(latest);
+      if (snapshot.dataState !== 'ok') {
+        return 0;
+      }
+      const candidates = listAdvancedBreakpointTasks(db);
+      if (candidates.length === 0) {
+        return 0;
+      }
+      const calendar = getCalendar();
+      const intervalsByCode = getSuspensionIntervals(latest);
+      let repaired = 0;
+      for (const item of candidates) {
+        const firstUnconfirmed = nextTradingDay(calendar, item.lastBarDate);
+        if (!firstUnconfirmed || firstUnconfirmed > item.lastSuccessDate) {
+          continue;
+        }
+        const intervals = intervalsByCode.get(item.stockCode);
+        if (!intervals || intervals.length === 0) {
+          continue;
+        }
+        if (!isTailCovered(intervals, firstUnconfirmed, item.lastSuccessDate)) {
+          continue;
+        }
+        if (repairTaskBreakpoint(db, item.taskKey, item.lastBarDate, nowSec()) > 0) {
+          repaired += 1;
+          log.info(
+            `修复停牌误推进断点: ${item.stockCode} ${item.lastSuccessDate} → ${item.lastBarDate}`
+          );
+        }
+      }
+      if (repaired > 0) {
+        summaryCache = null;
+        log.info(`停牌误推进断点修复完成: ${repaired} 个任务`);
+      }
+      return repaired;
+    } catch (error) {
+      log.warn(`停牌误推进断点修复失败（不阻断启动）: ${describeSyncError(error)}`);
+      return 0;
+    }
+  };
+
+  /**
+   * 清理不再属于真实缺口、但仍为 pending 的日线任务
+   *
+   * 停复牌数据不是 `ok` 时，真实缺口集合等于全部待补任务，调用不会清理任何任务。
+   * @returns 清理的任务数
+   */
+  const clearCoveredPendingTasks = (): number => {
+    const latest = getLatestTradeDate();
+    if (!latest) {
+      return 0;
+    }
+    const summary = getIncrementalSummary(latest);
+    const cleaned = markPendingDailyTasksSuccessExcept(db, summary.realGapTaskKeys, nowSec());
+    if (cleaned > 0) {
+      summaryCache = null;
+      log.info(
+        `调度前清理非真实缺口 pending: ${cleaned} 个（停牌覆盖 ${summary.suspensionCoveredTaskCount} 个）`
+      );
+    }
+    return cleaned;
+  };
+
   /**
    * 修复「已成功但断点停滞」的日线任务
    *
    * 这类任务不会被调度器领取（不是 pending/failed），用户点任何按钮都不会重跑，
    * 表现为 `last_success_date` 永远停在某个历史日期。命中后置为 `pending` 并保留断点，
    * 由下一次「开始/继续」通过缺口续拉补齐；不清空断点、不删除已有数据。
+   * 缺失尾部已被确认停牌区间完全覆盖的证券不重置：它们本来就等复牌，重置只会白跑。
    * @returns 被重置的证券数量
    */
   const healStalledDailyTasks = (): number => {
@@ -699,10 +858,22 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       if (stalled.length === 0) {
         return 0;
       }
-      const codes = Array.from(new Set(stalled.map(item => item.stockCode)));
+      const allCodes = Array.from(new Set(stalled.map(item => item.stockCode)));
+      const coveredKeys = new Set(
+        getIncrementalSummary(latest).suspensionCoveredTaskKeys
+      );
+      const codes = allCodes.filter(
+        code => !coveredKeys.has(buildTaskKey(code, 'raw_daily'))
+      );
+      const skipped = allCodes.length - codes.length;
+      if (codes.length === 0) {
+        log.info(`断点停滞自愈：${skipped} 只证券属于停牌覆盖，跳过重置`);
+        return 0;
+      }
       resetTasksForStocks(db, codes, nowSec());
       log.info(
-        `断点停滞自愈：${codes.length} 只证券的日线任务已重置为待补（断点保留）`
+        `断点停滞自愈：${codes.length} 只证券的日线任务已重置为待补（断点保留）` +
+          (skipped > 0 ? `，停牌覆盖跳过 ${skipped} 只` : '')
       );
       return codes.length;
     } catch (error) {
@@ -711,6 +882,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     }
   };
 
+  repairSuspensionAdvancedBreakpoints();
   healStalledDailyTasks();
 
   /** 确保限速器已创建；批量预取发生在调度器启动前，不能依赖 runScheduler 初始化 */
@@ -1116,8 +1288,14 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
    * 只对「实际请求过」的区间做判定：未请求的区间不记为缺口。
    * 探针可用且探针没有该交易日 → 「两源均无」；否则（探针有但搜狐没有，或探针不可用）
    * → 「数据源缺失」。
+   * 已确认停牌覆盖的交易日不记为缺口：停牌事实由停牌事件表承载。
+   * @param suspensionIntervals 该证券已确认停牌区间（停复牌数据非 ok 时为空）
    */
-  const recordResumeGaps = (security: MarketSecurityRow, result: ResumeResult): void => {
+  const recordResumeGaps = (
+    security: MarketSecurityRow,
+    result: ResumeResult,
+    suspensionIntervals: readonly SuspensionInterval[] = []
+  ): void => {
     if (result.coveredRanges.length === 0) {
       return;
     }
@@ -1137,6 +1315,9 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           continue;
         }
         if (barDates.has(date) || seen.has(date)) {
+          continue;
+        }
+        if (isDateInSuspension(suspensionIntervals, date)) {
           continue;
         }
         seen.add(date);
@@ -1338,11 +1519,15 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     }
   };
 
-  /** 原始日线质量检查 */
+  /**
+   * 原始日线质量检查
+   * @param suspensionIntervals 该证券已确认停牌区间；覆盖的交易日不计为缺口
+   */
   const collectRawIssues = (
     security: MarketSecurityRow,
     bars: readonly MarketDailyBar[],
-    range: { startDate: string; endDate: string }
+    range: { startDate: string; endDate: string },
+    suspensionIntervals: readonly SuspensionInterval[] = []
   ): MarketQualityIssue[] => {
     const issues: MarketQualityIssue[] = [
       ...detectDuplicateDates(security.code, bars),
@@ -1357,7 +1542,12 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     const expectedStart =
       listDate && listDate > range.startDate ? listDate : range.startDate;
     const gapEnd = firstBar && firstBar < expectedStart ? firstBar : range.endDate;
-    const expected = getCalendar().filter(date => date >= expectedStart && date <= gapEnd);
+    const expected = getCalendar().filter(
+      date =>
+        date >= expectedStart &&
+        date <= gapEnd &&
+        !isDateInSuspension(suspensionIntervals, date)
+    );
     if (expected.length > 0) {
       issues.push(...detectGap(security.code, expected, actualDates));
     }
@@ -1438,6 +1628,11 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     // 前移带回的前一交易日只参与因子推导，不改变断点推进口径
     const newBars = incremental ? bars.filter(bar => bar.tradeDate >= startIso) : bars;
 
+    // 缺失尾部被确认停牌覆盖时，不推进断点、不记录缺口：停牌事实由停牌事件表承载
+    const suspensionCovered = suspensionCoversGap(stockCode, task.lastSuccessDate, endDate);
+    // 停复牌数据非 ok 时返回空表，缺口记录自动退化为原口径
+    const suspensionIntervals = getSuspensionIntervals(endDate).get(stockCode) ?? [];
+
     if (newBars.length > 0) {
       upsertDailyRaw(db, stockCode, newBars, DAILY_RAW_SOURCE, nowSec());
       // 复牌后首根有效日线可关闭未关闭的停牌事件；失败不影响行情写入，
@@ -1463,13 +1658,19 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         calendar,
         now: nowSec(),
       });
-      recordIssues(collectRawIssues(security, newBars, { startDate: startIso, endDate }));
+      recordIssues(
+        collectRawIssues(security, newBars, { startDate: startIso, endDate }, suspensionIntervals)
+      );
     }
 
     // 缺口记录独立于「本次是否有新增 bar」：卡死任务也要能留下缺口证据
-    recordResumeGaps(security, resumed);
+    recordResumeGaps(security, resumed, suspensionIntervals);
     if (resumed.exhausted) {
       log.warn(`缺口续拉达到预算上限，剩余区间记为缺口（保留断点）: ${stockCode} ${security.name}`);
+    } else if (resumed.noMoreData && suspensionCovered) {
+      log.info(
+        `停牌覆盖缺失尾部，保留断点 ${task.lastSuccessDate}: ${stockCode} ${security.name}`
+      );
     } else if (resumed.noMoreData) {
       log.info(`缺口续拉未取得更多数据，断点推进到 ${endDate}: ${stockCode} ${security.name}`);
     }
@@ -1488,12 +1689,21 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     }
 
     if (bars.length === 0) {
+      if (suspensionCovered) {
+        log.info(
+          `区间内无 bar 且被停牌覆盖，保留断点 ${task.lastSuccessDate}: ${stockCode} ${security.name}`
+        );
+        return task.lastSuccessDate;
+      }
       // 未上市期间或区间内无交易日：视为正常结果，断点推进到终点
       return endDate;
     }
 
     // 探针确认没有更多可取得的数据：断点推进到终点，避免每次运行重复探测同一缺口
     if (resumed.noMoreData) {
+      if (suspensionCovered) {
+        return task.lastSuccessDate;
+      }
       return endDate;
     }
 
@@ -1822,6 +2032,8 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
             const latest = getLatestTradeDate();
             if (latest) {
               await prefetchIncrementalBars(latest, getIncrementalSummary(latest));
+              // 续跑前清理遗留的非真实缺口 pending（含停牌覆盖任务）
+              clearCoveredPendingTasks();
             }
           }
         }
@@ -1884,11 +2096,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           return { success: false, error: '存在尚未完成的全量回填任务，请先完成全量回填' };
         }
         if (mode === 'incremental') {
-          const cleaned = markPendingDailyTasksSuccessExcept(db, summary.realGapTaskKeys, nowSec());
-          if (cleaned > 0) {
-            log.info(`增量恢复清理无缺口 pending 任务: ${cleaned} 个`);
-            summaryCache = null;
-          }
+          clearCoveredPendingTasks();
         }
         if (summary.behindCount === 0) {
           return { success: true };
@@ -1948,6 +2156,8 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         if (inserted > 0) {
           log.info(`刷新证券池后补建日线任务: ${inserted} 个`);
         }
+        // 调度器会领取所有 pending 日线任务，启动前先排除非真实缺口（含停牌覆盖）
+        clearCoveredPendingTasks();
         startScheduler();
         return { success: true };
       } catch (error) {
@@ -1974,6 +2184,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           return { success: true };
         }
         setControl('running', readMode() === 'incremental' ? 'incremental' : 'full');
+        clearCoveredPendingTasks();
         startScheduler();
         return { success: true };
       } catch (error) {

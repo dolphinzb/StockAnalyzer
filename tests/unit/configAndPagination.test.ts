@@ -133,6 +133,23 @@ describe('配置加载与默认值合并', () => {
     expect(saveConfig(submit(''), database)).toBe(true);
     expect(readStored().api).toEqual({ provider: 'tencent', url: getQuoteEndpoint('tencent') });
   });
+
+  it('MA 配置缺失与坏值回落到默认值', () => {
+    const merged = mergeWithDefaultConfig({
+      ma: { lines: [
+        { period: 12, color: '#ffffff', visible: true },
+        { period: 1, color: 'not-a-color', visible: 'yes' },
+        { period: 12, color: '#000000', visible: false },
+      ] },
+    });
+    expect(merged.ma.lines).toEqual([{ period: 12, color: '#ffffff', visible: true }]);
+    expect(mergeWithDefaultConfig({}).ma.lines).toEqual([
+      { period: 5, color: '#facc15', visible: true },
+      { period: 10, color: '#f472b6', visible: true },
+      { period: 20, color: '#38bdf8', visible: true },
+      { period: 60, color: '#a78bfa', visible: true },
+    ]);
+  });
 });
 
 describe('交易记录分页参数安全', () => {

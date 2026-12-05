@@ -74,12 +74,65 @@ export interface ApiConfig {
 }
 
 /**
+ * 单条 MA 均线配置
+ */
+export interface MaLineConfig {
+  /** 均线周期（交易日数） */
+  period: number;
+  /** 线条颜色（CSS 颜色值） */
+  color: string;
+  /** 是否显示该均线 */
+  visible: boolean;
+}
+
+/**
+ * MA 均线配置
+ */
+export interface MaConfig {
+  /** 均线列表，按配置顺序绘制与展示 */
+  lines: MaLineConfig[];
+}
+
+/**
+ * 单条 MA 均线序列（含计算结果）
+ */
+export interface MaSeries extends MaLineConfig {
+  /** 与收盘价序列等长的均线值；预热期或断点处为 null */
+  values: Array<number | null>;
+}
+
+/**
+ * tooltip 中单条 MA 的展示值
+ */
+export interface MaTooltipValue {
+  /** 均线周期 */
+  period: number;
+  /** 线条颜色 */
+  color: string;
+  /** 该位置的均线值；预热期或断点处为 null */
+  value: number | null;
+}
+
+/**
+ * 默认 MA 均线配置（5/10/20/60），供前后端与测试共用同一份基准值
+ */
+export const DEFAULT_MA_CONFIG: MaConfig = {
+  lines: [
+    { period: 5, color: '#facc15', visible: true },
+    { period: 10, color: '#f472b6', visible: true },
+    { period: 20, color: '#38bdf8', visible: true },
+    { period: 60, color: '#a78bfa', visible: true },
+  ],
+};
+
+/**
  * 应用配置
  */
 export interface AppConfig {
   trading: TradingConfig;
   polling: PollingConfig;
   api: ApiConfig;
+  ma: MaConfig;
 }
 
 /**

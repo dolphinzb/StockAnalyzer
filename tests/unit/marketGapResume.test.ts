@@ -31,6 +31,7 @@ import {
   insertPendingTasks,
   insertQualityIssues,
   listStalledRawDailyTasks,
+  markPendingDailyTasksSuccessExcept,
   markTaskSuccess,
   readDailyRaw,
   replaceAdjustFactors,
@@ -919,5 +920,32 @@ describe('停牌误推进断点自动修复', () => {
     });
 
     expect(getTask(db, buildTaskKey('160618', 'raw_daily'))?.lastSuccessDate).toBe('2026-11-24');
+  });
+});
+
+describe('调度前清理非真实缺口 pending 任务', () => {
+  it('保留尚无 last_success_date 的新建日线任务', () => {
+    insertPendingTasks(
+      db,
+      [
+        { stockCode: '600519', dataKind: 'raw_daily' },
+        { stockCode: '000001', dataKind: 'raw_daily' },
+      ],
+      1
+    );
+    markTaskSuccess(db, buildTaskKey('000001', 'raw_daily'), '2026-11-24', 2);
+    setTasksPending(db, [buildTaskKey('000001', 'raw_daily')], 3);
+
+    const cleaned = markPendingDailyTasksSuccessExcept(db, [], 4);
+
+    expect(cleaned).toBe(1);
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))).toMatchObject({
+      status: 'pending',
+      lastSuccessDate: null,
+    });
+    expect(getTask(db, buildTaskKey('000001', 'raw_daily'))).toMatchObject({
+      status: 'success',
+      lastSuccessDate: '2026-11-24',
+    });
   });
 });

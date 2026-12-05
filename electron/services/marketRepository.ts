@@ -1513,6 +1513,8 @@ export function setTasksPending(
 /**
  * 清理不再属于真实缺口、但仍停留在 pending 的日线任务。
  *
+ * 只清理已有断点（`last_success_date` 非空）的任务；新建证券的全量回填任务
+ * 尚无断点，即使不在真实缺口集合里也必须保持 pending 供调度器下载。
  * 只把状态改为 success，保留 `last_success_date`，不删除任务行；
  * 停牌覆盖任务因此不会推进断点，复牌后仍可重新分类为真实缺口。
  * @param keepTaskKeys 仍需保持 pending 的真实缺口任务键
@@ -1525,7 +1527,7 @@ export function markPendingDailyTasksSuccessExcept(
 ): number {
   const keep = new Set(keepTaskKeys);
   const staleTaskKeys = listDailyTasks(db)
-    .filter(task => task.status === 'pending')
+    .filter(task => task.status === 'pending' && task.lastSuccessDate !== null)
     .map(task => buildTaskKey(task.stockCode, task.dataKind))
     .filter(taskKey => !keep.has(taskKey));
 

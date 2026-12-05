@@ -24,7 +24,11 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { REGISTRY } from '../../shared/patterns';
 import type { CandlestickPatternCode, KlineData, PatternDirection, PatternHit, TradeRecord } from '../../shared/types';
 import PatternMultiSelect from '../components/PatternMultiSelect.vue';
+import MaLegend from '../components/MaLegend.vue';
+import MaSettingsDialog from '../components/MaSettingsDialog.vue';
 import { useKlineChart, type TooltipInfo } from '../composables/useKlineChart';
+import { useMaIndicator } from '../composables/useMaIndicator';
+import { getPricePrecision } from '../utils/formatPrice';
 import { useToast } from '../composables/useToast';
 import { usePatternScanStore, type PatternScanAdjustType } from '../stores/patternScan';
 import { useWatchlistStore } from '../stores/watchlist';
@@ -41,6 +45,10 @@ const { showToast } = useToast();
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 /** K 线图 composable 实例 */
 const klineChart = useKlineChart(canvasRef);
+/** 均线指标 */
+const ma = useMaIndicator();
+/** K线数据 tooltip（日期/收盘/MA） */
+const klineTooltipInfo = klineChart.klineTooltipInfo;
 /** 当前 tooltip（用于叠加层展示形态名/交易信息） */
 const tooltipInfo = ref<TooltipInfo>({
   visible: false,
@@ -204,6 +212,28 @@ function syncTooltip(info: TooltipInfo): void {
   tooltipInfo.value = { ...info };
 }
 
+function handleMaToggle(periodValue: number): void {
+  void ma.toggleLine(periodValue);
+}
+
+async function handleMaSettingsSave(lines: typeof ma.lines.value): Promise<void> {
+  const ok = await ma.saveLines(lines);
+  if (ok) ma.settingsVisible.value = false;
+}
+
+function formatMaValue(value: number): string {
+  return value.toFixed(2);
+}
+
+watch(ma.series, (series) => {
+  if (store.klines.length > 0) klineChart.setMaSeries(series);
+}, { immediate: true });
+
+/** 格式化价格显示：精度随证券类型（基金3位小数，股票2位小数） */
+function formatPrice(value: number): string {
+  return value.toFixed(getPricePrecision(store.currentStock?.stockCode ?? ''));
+}
+
 /**
  * 加载 K 线 + 交易记录到图表
  * - 形态扫描页面不展示交易记录（PRD §6.2 仅要求形态标记）
@@ -215,6 +245,7 @@ function refreshChart(): void {
   // 形态扫描页不展示交易标注，传入空数组即可
   const trades: TradeRecord[] = [];
   klineChart.setData(klines, trades);
+  ma.recompute(klines);
   klineChart.setPatternMarkers(sortedHits.value);
 }
 
@@ -429,6 +460,33 @@ onBeforeUnmount(() => {
           @wheel="klineChart.onWheel"
         ></canvas>
 
+        <MaLegend
+          v-if="store.klines.length > 0"
+          :series="ma.series.value"
+          @toggle="handleMaToggle"
+          @settings="ma.openSettings"
+        />
+
+        <!-- K线数据 tooltip（日期/收盘/MA） -->
+        <div
+          v-if="klineTooltipInfo.visible"
+          class="pattern-ma-tooltip"
+          :class="`placement-${klineTooltipInfo.placement}`"
+          :style="{ left: klineTooltipInfo.x + 'px', top: klineTooltipInfo.y + 'px' }"
+        >
+          <div class="tooltip-date">{{ klineTooltipInfo.date }}</div>
+          <div class="tooltip-row"><span>收盘价</span><span>{{ formatPrice(klineTooltipInfo.close) }}</span></div>
+          <div
+            v-for="maValue in klineTooltipInfo.maValues"
+            v-show="maValue.value != null"
+            :key="maValue.period"
+            class="tooltip-row"
+          >
+            <span :style="{ color: maValue.color }">MA{{ maValue.period }}</span>
+            <span :style="{ color: maValue.color }">{{ maValue.value == null ? '—' : formatMaValue(maValue.value) }}</span>
+          </div>
+        </div>
+
         <!-- 空状态：在图表区域给出同步提示（与列表区呼应） -->
         <div v-if="store.klines.length === 0 && store.currentStock === null" class="chart-placeholder">
           <span>请先选择股票</span>
@@ -456,6 +514,14 @@ onBeforeUnmount(() => {
       <div v-if="store.klines.length > 0" class="chart-hint">
         💡 滚轮缩放 | 拖动平移 | 悬停形态标记查看详情
       </div>
+
+      <MaSettingsDialog
+        v-model="ma.settingsVisible.value"
+        :lines="ma.lines.value"
+        :error="ma.error.value"
+        :saving="ma.saving.value"
+        @save="handleMaSettingsSave"
+      />
     </section>
   </div>
 </template>
@@ -782,6 +848,36 @@ onBeforeUnmount(() => {
     gap: 2px;
     font-size: var(--font-size-xs);
     color: var(--text-disabled);
+  }
+}
+
+/* K线数据 Tooltip（日期/收盘/MA） */
+.pattern-ma-tooltip {
+  position: absolute;
+  z-index: var(--z-dropdown);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--font-size-xs);
+  color: var(--chart-tooltip-text);
+  white-space: nowrap;
+  pointer-events: none;
+  background: var(--chart-tooltip-bg);
+  border-radius: var(--radius-md);
+  transform: translate(-50%, calc(-100% - 14px));
+
+  &.placement-bottom {
+    transform: translate(-50%, 14px);
+  }
+
+  .tooltip-date {
+    margin-bottom: var(--space-1);
+    font-weight: var(--font-weight-semibold);
+  }
+
+  .tooltip-row {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space-4);
+    line-height: 1.7;
   }
 }
 </style>

@@ -6,7 +6,7 @@
  * 渲染进程传来的值必须在主进程入口处重新校验。
  */
 
-import type { IpcValidationErrorResult } from '../shared/types';
+import type { IpcValidationErrorResult, MaConfig, MaLineConfig } from '../shared/types';
 
 export interface IpcLogger {
   warn(message: string, meta?: Record<string, unknown>): void;
@@ -97,6 +97,13 @@ export const v = {
       fail(field, `不能大于 ${opts.max}`);
     }
     return num;
+  },
+
+  boolean: (field: string): Validator<boolean> => (value) => {
+    if (typeof value !== 'boolean') {
+      fail(field, '必须是布尔值');
+    }
+    return value as boolean;
   },
 
   enumOf: (field: string, allowed: readonly string[]): Validator<string> => (value) => {
@@ -213,6 +220,33 @@ const TRADE_TYPES = ['BUY', 'SELL', 'DIVIDEND'] as const;
 const TRANSFER_TYPES = ['IN', 'OUT', 'DIVIDEND', 'DIVIDEND_TAX', 'STOCK_BUY', 'STOCK_SELL', 'INTEREST'] as const;
 const API_PROVIDERS = ['sina', 'eastmoney', 'tencent'] as const;
 
+/** 单条 MA 线条：天数 2..250 的整数、6 位十六进制颜色、布尔可见性 */
+const maLineValidator = v.object('config.ma.lines[]', {
+  period: v.number('config.ma.lines[].period', { integer: true, min: 2, max: 250 }),
+  color: v.string('config.ma.lines[].color', { pattern: /^#[0-9a-fA-F]{6}$/ }),
+  visible: v.boolean('config.ma.lines[].visible'),
+});
+
+/** MA 线条数组：结构/条数校验之外，额外保证天数不重复 */
+const validateMaConfig: Validator<MaLineConfig[]> = (value) => {
+  const lines = v.arrayOf('config.ma.lines', maLineValidator, { minLength: 1, maxLength: 8 })(value) as MaLineConfig[];
+  const periods = new Set<number>();
+  for (const line of lines) {
+    if (periods.has(line.period)) {
+      fail('config.ma.lines', '天数不可重复');
+    }
+    periods.add(line.period);
+  }
+  return lines;
+};
+
+const maConfigValidator: Validator<MaConfig> = (value) => {
+  const parsed = v.object('config.ma', {
+    lines: validateMaConfig,
+  })(value);
+  return { lines: parsed.lines as MaLineConfig[] };
+};
+
 const appConfigValidator = v.object('config', {
   trading: v.object('config.trading', {
     morningStart: v.string('config.trading.morningStart', { pattern: TIME_PATTERN }),
@@ -228,6 +262,7 @@ const appConfigValidator = v.object('config', {
     // 该值由主进程按 provider 派生、不参与落盘，故允许空串（仅结构兼容）
     url: v.string('config.api.url', { allowEmpty: true }),
   }),
+  ma: maConfigValidator,
 });
 
 const tradeInputShape: Record<string, Validator> = {

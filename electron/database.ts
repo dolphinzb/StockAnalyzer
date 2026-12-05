@@ -3,8 +3,8 @@ import log from 'electron-log';
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { basename, join } from 'path';
 import { SqliteDatabase, type DatabaseLike, type SqlValue } from './sqliteEngine';
-import type { AddTradeResult, AppConfig, QuoteProviderId } from '../shared/types';
-import { getQuoteEndpoint } from '../shared/types';
+import type { AddTradeResult, AppConfig, MaConfig, MaLineConfig, QuoteProviderId } from '../shared/types';
+import { DEFAULT_MA_CONFIG, getQuoteEndpoint } from '../shared/types';
 import { getUserVersion, getPendingMigrations, runMigrations } from './migrations';
 import { recalculateBalancesFrom } from './services/fundService';
 import {
@@ -57,6 +57,16 @@ export interface UpdateStockInput {
 const PROVIDER_IDS: QuoteProviderId[] = ['sina', 'eastmoney', 'tencent'];
 
 /**
+ * MA 线条默认调色板，新增线条时按序取用
+ */
+export const MA_PALETTE = ['#facc15', '#f472b6', '#38bdf8', '#a78bfa', '#4ade80', '#fb923c', '#22d3ee', '#f87171'];
+
+/**
+ * 默认 MA 线条（深拷贝共享常量，避免外部引用改写默认值）
+ */
+const DEFAULT_MA_LINES: MaLineConfig[] = JSON.parse(JSON.stringify(DEFAULT_MA_CONFIG.lines)) as MaLineConfig[];
+
+/**
  * 按 provider 派生唯一的合法 API 配置。
  * `url` 不接受外部输入，始终等于该 provider 的只读端点；非法 provider 回退新浪。
  */
@@ -78,10 +88,38 @@ export const DEFAULT_CONFIG: AppConfig = {
     interval: 1,
   },
   api: normalizeApiConfig('sina'),
+  ma: { lines: DEFAULT_MA_LINES.map((line) => ({ ...line })) },
 };
+
+/** 深拷贝默认配置，避免调用方改写与 DEFAULT_CONFIG 共享的引用（含 ma/api/trading/polling 子对象） */
+const cloneDefaultConfig = (): AppConfig => JSON.parse(JSON.stringify(DEFAULT_CONFIG)) as AppConfig;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 归一化 MA 配置：仅接受合法线条对象，period 去重、最多 8 条；
+ * 过滤后为空时回落到默认线条的深拷贝，避免拿到畸形或共享引用对象。
+ */
+function normalizeMaConfig(value: unknown): MaConfig {
+  const candidates = isRecord(value) && Array.isArray(value.lines) ? value.lines : [];
+  const seen = new Set<number>();
+  const lines: MaLineConfig[] = [];
+
+  for (const entry of candidates as unknown[]) {
+    if (lines.length >= 8) break;
+    if (!isRecord(entry)) continue;
+    const { period, color, visible } = entry;
+    if (typeof period !== 'number' || !Number.isInteger(period) || period < 2 || period > 250) continue;
+    if (typeof color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(color)) continue;
+    if (typeof visible !== 'boolean') continue;
+    if (seen.has(period)) continue;
+    seen.add(period);
+    lines.push({ period, color, visible });
+  }
+
+  return { lines: lines.length > 0 ? lines : DEFAULT_MA_LINES.map((line) => ({ ...line })) };
 }
 
 /**
@@ -93,6 +131,7 @@ export function mergeWithDefaultConfig(raw: unknown): AppConfig {
   const trading = isRecord(source.trading) ? source.trading : {};
   const polling = isRecord(source.polling) ? source.polling : {};
   const api = isRecord(source.api) ? source.api : {};
+  const ma = normalizeMaConfig(source.ma);
 
   const timeOr = (value: unknown, fallback: string): string =>
     typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : fallback;
@@ -111,6 +150,7 @@ export function mergeWithDefaultConfig(raw: unknown): AppConfig {
     },
     // url 一律由 provider 派生，库中的历史地址（如东财单只端点）在读取时被纠正
     api: normalizeApiConfig(api.provider),
+    ma,
   };
 }
 
@@ -262,7 +302,7 @@ export async function runInTransaction<T>(
 export function loadConfig(): AppConfig {
   if (!db) {
     log.warn('数据库未初始化，使用默认配置');
-    return { ...DEFAULT_CONFIG };
+    return cloneDefaultConfig();
   }
 
   try {
@@ -276,7 +316,7 @@ export function loadConfig(): AppConfig {
     log.error('从数据库加载配置失败:', error);
   }
 
-  return { ...DEFAULT_CONFIG };
+  return cloneDefaultConfig();
 }
 
 /**

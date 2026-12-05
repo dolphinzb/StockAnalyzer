@@ -6,6 +6,9 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useKlineChart } from '../composables/useKlineChart';
 import { useNavigation } from '../composables/useNavigation';
+import { useMaIndicator } from '../composables/useMaIndicator';
+import MaLegend from '../components/MaLegend.vue';
+import MaSettingsDialog from '../components/MaSettingsDialog.vue';
 import { getPricePrecision } from '../utils/formatPrice';
 import type {
   KlineData,
@@ -57,6 +60,7 @@ const canvasRef = ref<HTMLCanvasElement | null>(null);
 const klineChart = useKlineChart(canvasRef);
 /** 顶层引用供模板自动解包（ composable 内部 ref 不会在嵌套对象上自动解包） */
 const klineTooltipInfo = klineChart.klineTooltipInfo;
+const ma = useMaIndicator();
 
 const pricePrecision = computed(() =>
   selected.value ? getPricePrecision(selected.value.code) : 2
@@ -178,7 +182,9 @@ async function loadKline(): Promise<void> {
       return;
     }
     await nextTick();
-    klineChart.setData(toKlineData(bars, security.code), [], period.value as KlinePeriod);
+    const klines = toKlineData(bars, security.code);
+    klineChart.setData(klines, [], period.value as KlinePeriod);
+    ma.recompute(klines);
     hasChart.value = true;
   } catch (caught) {
     if (seq !== klineSeq) {
@@ -199,6 +205,23 @@ function switchPeriod(next: MarketKlinePeriod): void {
 function switchAdjust(next: MarketKlineAdjust): void {
   adjust.value = next;
 }
+
+function handleMaToggle(periodValue: number): void {
+  void ma.toggleLine(periodValue);
+}
+
+async function handleMaSettingsSave(lines: typeof ma.lines.value): Promise<void> {
+  const ok = await ma.saveLines(lines);
+  if (ok) ma.settingsVisible.value = false;
+}
+
+function formatMaValue(value: number): string {
+  return value.toFixed(2);
+}
+
+watch(ma.series, (series) => {
+  if (hasChart.value) klineChart.setMaSeries(series);
+}, { immediate: true });
 
 function handleMouseMove(event: MouseEvent): void {
   klineChart.onMouseMove(event);
@@ -353,6 +376,13 @@ onBeforeUnmount(() => {
         @wheel="klineChart.onWheel"
       ></canvas>
 
+      <MaLegend
+        v-if="hasChart && !isEmpty && !error"
+        :series="ma.series.value"
+        @toggle="handleMaToggle"
+        @settings="ma.openSettings"
+      />
+
       <div
         v-if="klineTooltipInfo.visible"
         class="kline-tooltip"
@@ -376,8 +406,25 @@ onBeforeUnmount(() => {
             {{ klineTooltipInfo.changeAmount == null ? '—' : formatChange(klineTooltipInfo.changeAmount) }}
           </span>
         </div>
+        <div
+          v-for="maValue in klineTooltipInfo.maValues"
+          v-show="maValue.value != null"
+          :key="maValue.period"
+          class="tooltip-row"
+        >
+          <span :style="{ color: maValue.color }">MA{{ maValue.period }}</span>
+          <span :style="{ color: maValue.color }">{{ maValue.value == null ? '—' : formatMaValue(maValue.value) }}</span>
+        </div>
       </div>
     </div>
+
+    <MaSettingsDialog
+      v-model="ma.settingsVisible.value"
+      :lines="ma.lines.value"
+      :error="ma.error.value"
+      :saving="ma.saving.value"
+      @save="handleMaSettingsSave"
+    />
 
     <div v-if="hasChart && !isEmpty && !error" class="chart-hint">滚轮缩放 | 拖动平移</div>
   </div>

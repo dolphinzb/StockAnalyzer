@@ -15,7 +15,7 @@
  */
 
 import { onUnmounted, ref, type Ref } from 'vue';
-import type { KlineData, KlinePeriod, PatternDirection, PatternHit, TradeRecord } from '../../shared/types';
+import type { KlineData, KlinePeriod, MaSeries, MaTooltipValue, PatternDirection, PatternHit, TradeRecord } from '../../shared/types';
 import { getPricePrecision } from '../utils/formatPrice';
 import { token } from '../utils/designTokens';
 
@@ -137,6 +137,8 @@ export interface KlineTooltipInfo {
   changePercent: number | null;
   /** 涨跌趋势（驱动着色：涨红/跌绿/平灰） */
   trend: 'up' | 'down' | 'flat';
+  /** 各条 MA 在命中 K 线上的值（顺序与配置一致） */
+  maValues: MaTooltipValue[];
 }
 
 /**
@@ -173,6 +175,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     changeAmount: null,
     changePercent: null,
     trend: 'flat',
+    maValues: [],
   });
 
   /** 当前K线数据 */
@@ -193,6 +196,8 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
   let markerAreas: { x: number; y: number; radius: number; record: TradeRecord }[] = [];
   /** 形态标注区域缓存（用于 tooltip 检测，独立于交易标注） */
   let patternMarkerAreas: { x: number; y: number; radius: number; hit: PatternHit }[] = [];
+  /** 当前 MA 序列（来自 useMaIndicator，索引与 klineData 对齐） */
+  let maSeries: MaSeries[] = [];
 
   /**
    * 设置数据并触发重绘
@@ -210,8 +215,16 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     zoomLevel.value = 1.0;
     markerAreas = [];
     patternMarkerAreas = [];
-    // 重置K线数据tooltip状态
-    klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false };
+    // 换数据/周期/复权后清空旧 MA 序列，避免旧序列参与绘制与 tooltip，直到调用方推送新序列
+    maSeries = [];
+    // 重置K线数据tooltip状态（含旧 MA 值）
+    klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false, maValues: [] };
+    requestRedraw();
+  }
+
+  /** 设置 MA 序列并触发重绘。series 索引与 klineData 对齐。 */
+  function setMaSeries(series: MaSeries[]): void {
+    maSeries = series;
     requestRedraw();
   }
 
@@ -334,9 +347,26 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
 
     if (visibleKlines.length === 0) return;
 
-    // 计算价格范围
-    const priceMin = Math.min(...visibleKlines.map(k => k.low ?? 0));
-    const priceMax = Math.max(...visibleKlines.map(k => k.high ?? 0));
+    // 计算价格范围（可见 MA 值一并纳入，避免均线越出画布）
+    // 蜡烛价格只收集有限值：缺失/NaN/Infinity 不参与，避免污染价格轴
+    const candlePrices: number[] = [];
+    for (const k of visibleKlines) {
+      for (const price of [k.low, k.high]) {
+        if (price != null && Number.isFinite(price)) candlePrices.push(price);
+      }
+    }
+    const visibleMaValues: number[] = [];
+    for (const series of maSeries) {
+      if (!series.visible) continue;
+      for (let i = Math.max(0, startIdx); i < endIdx; i++) {
+        const value = series.values[i];
+        if (value != null && Number.isFinite(value)) visibleMaValues.push(value);
+      }
+    }
+    // 蜡烛无有效价格但存在有效 MA 时，价格轴仍由 MA 决定；两者皆无则退化为 0 避免 Infinity/NaN
+    if (candlePrices.length === 0 && visibleMaValues.length === 0) candlePrices.push(0, 0);
+    const priceMin = Math.min(...candlePrices, ...visibleMaValues);
+    const priceMax = Math.max(...candlePrices, ...visibleMaValues);
     const priceRange = priceMax - priceMin || 1;
     const pricePadding = priceRange * 0.05; // 上下留5%空白
     const adjustedPriceMin = priceMin - pricePadding;
@@ -351,6 +381,12 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
 
     // 绘制蜡烛图（使用动态步长）
     drawCandles(ctx, visibleKlines, candleAreaHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
+
+    // 绘制 MA 均线（叠加在蜡烛之上，位于成交量之前）
+    for (const series of maSeries) {
+      if (!series.visible) continue;
+      drawMaLine(ctx, series, Math.max(0, startIdx), visibleKlines.length, candleAreaHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
+    }
 
     // 绘制成交量柱状图（使用动态步长）
     drawVolume(ctx, visibleKlines, volumeAreaTop, volumeAreaHeight, volumeMax, dynamicCandleStep);
@@ -463,6 +499,32 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
   function adjustedMax(priceMin: number, _priceRange: number): number {
     // 返回价格最大值（用于 Y 坐标计算：priceMax - price 得到偏移量）
     return priceMin + _priceRange;
+  }
+
+  /** 绘制单条 MA 均线：遇 null/非有限值断笔，不连线 */
+  function drawMaLine(
+    ctx: CanvasRenderingContext2D,
+    series: MaSeries,
+    startIdx: number,
+    visibleCount: number,
+    candleAreaHeight: number,
+    priceMin: number,
+    priceRange: number,
+    dynamicCandleStep: number
+  ): void {
+    ctx.strokeStyle = series.color;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    let penDown = false;
+    for (let i = 0; i < visibleCount; i++) {
+      const value = series.values[startIdx + i];
+      if (value == null || !Number.isFinite(value)) { penDown = false; continue; }
+      const x = i * dynamicCandleStep + dynamicCandleStep / 2;
+      const y = CHART_CONFIG.PADDING_TOP + ((adjustedMax(priceMin, priceRange) - value) / priceRange) * candleAreaHeight;
+      if (penDown) ctx.lineTo(x, y);
+      else { ctx.moveTo(x, y); penDown = true; }
+    }
+    ctx.stroke();
   }
 
   /**
@@ -982,6 +1044,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     if (dataIndex < 0 || dataIndex >= klineData.length) return null;
 
     const kline = klineData[dataIndex];
+    if (!kline) return null;
     if (kline.open == null || kline.close == null || kline.high == null || kline.low == null) {
       return null;
     }
@@ -991,6 +1054,13 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     const changePercent = kline.changePercent ?? null;
     const trend: KlineTooltipInfo['trend'] =
       changeAmount == null ? 'flat' : changeAmount > 0 ? 'up' : changeAmount < 0 ? 'down' : 'flat';
+
+    const maValues: MaTooltipValue[] = maSeries
+      .filter(series => series.visible)
+      .map(series => {
+        const value = series.values[dataIndex];
+        return { period: series.period, color: series.color, value: value != null && Number.isFinite(value) ? value : null };
+      });
 
     // 锚点X锚定蜡烛中心并钳制在有效范围内，防止tooltip被容器左右边缘裁剪
     const candleCenterX = mouseIndex * dynamicCandleStep + dynamicCandleStep / 2;
@@ -1010,6 +1080,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
       changeAmount,
       changePercent,
       trend,
+      maValues,
     };
   }
 
@@ -1082,6 +1153,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
       rafId = null;
     }
     klineData = [];
+    maSeries = [];
     tradeRecords = [];
     markerAreas = [];
     // 清理形态标注状态（避免组件卸载后悬空引用）
@@ -1090,7 +1162,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     // 重置缩放级别
     zoomLevel.value = 1.0;
     // 重置K线数据tooltip状态
-    klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false };
+    klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false, maValues: [] };
   }
 
   // 组件卸载时自动清理
@@ -1104,6 +1176,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     tooltipInfo,
     klineTooltipInfo,
     setData,
+    setMaSeries,
     setPatternMarkers,
     clearPatternMarkers,
     scrollToIndex,

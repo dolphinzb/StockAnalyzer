@@ -15,6 +15,9 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import Modal from './Modal.vue';
 import { useKlineChart, type KlineTooltipInfo, type TooltipInfo } from '../composables/useKlineChart';
+import { useMaIndicator } from '../composables/useMaIndicator';
+import MaLegend from './MaLegend.vue';
+import MaSettingsDialog from './MaSettingsDialog.vue';
 import { getPricePrecision } from '../utils/formatPrice';
 import { KLINE_PERIODS, KLINE_PERIOD_LABELS, type KlineData, type KlinePeriod, type TradeRecord } from '../types';
 
@@ -48,6 +51,8 @@ const isEmpty = ref(false);
 const errorMsg = ref('');
 /** K线图 composable */
 const klineChart = useKlineChart(canvasRef);
+/** 均线指标 */
+const ma = useMaIndicator();
 /** tooltip 信息 */
 const tooltipInfo = ref<TooltipInfo>({
   visible: false,
@@ -72,6 +77,7 @@ const klineTooltipInfo = ref<KlineTooltipInfo>({
   changeAmount: null,
   changePercent: null,
   trend: 'flat',
+  maValues: [],
 });
 
 /**
@@ -115,6 +121,7 @@ async function loadChartData(showEmptyMsg = true): Promise<void> {
       // 等待 DOM 更新后设置数据并绘制（周期影响日期轴与标记归集）
       await nextTick();
       klineChart.setData(klines, trades, period.value);
+      ma.recompute(klines);
     }
   } catch (error) {
     isEmpty.value = true;
@@ -178,6 +185,8 @@ async function switchPeriod(next: KlinePeriod): Promise<void> {
 
 function handleClose(): void {
   klineChart.destroy();
+  tooltipInfo.value = { ...tooltipInfo.value, visible: false };
+  klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false };
   emit('update:modelValue', false);
 }
 
@@ -195,13 +204,31 @@ function syncKlineTooltip(info: KlineTooltipInfo): void {
   klineTooltipInfo.value = { ...info };
 }
 
+watch(() => klineChart.klineTooltipInfo.value, info => syncKlineTooltip(info), { deep: true });
+
+function handleMaToggle(periodValue: number): void {
+  void ma.toggleLine(periodValue);
+}
+
+async function handleMaSettingsSave(lines: typeof ma.lines.value): Promise<void> {
+  const ok = await ma.saveLines(lines);
+  if (ok) ma.settingsVisible.value = false;
+}
+
+function formatMaValue(value: number): string {
+  return value.toFixed(2);
+}
+
+watch(ma.series, (series) => {
+  if (!isEmpty.value) klineChart.setMaSeries(series);
+}, { immediate: true });
+
 /**
  * 鼠标移动事件处理：悬停检测 + 同步两类tooltip
  */
 function handleMouseMove(e: MouseEvent): void {
   klineChart.onMouseMove(e);
   syncTooltip(klineChart.tooltipInfo.value);
-  syncKlineTooltip(klineChart.klineTooltipInfo.value);
 }
 
 /**
@@ -316,6 +343,13 @@ onBeforeUnmount(() => {
           @wheel="klineChart.onWheel"
         ></canvas>
 
+        <MaLegend
+          v-if="!isLoading && !isEmpty"
+          :series="ma.series.value"
+          @toggle="handleMaToggle"
+          @settings="ma.openSettings"
+        />
+
         <!-- 交易标注 Tooltip -->
         <div
           v-if="tooltipInfo.visible"
@@ -357,8 +391,25 @@ onBeforeUnmount(() => {
               {{ klineTooltipInfo.changeAmount == null ? '—' : formatChange(klineTooltipInfo.changeAmount) }}
             </span>
           </div>
+          <div
+            v-for="maValue in klineTooltipInfo.maValues"
+            v-show="maValue.value != null"
+            :key="maValue.period"
+            class="tooltip-row"
+          >
+            <span :style="{ color: maValue.color }">MA{{ maValue.period }}</span>
+            <span :style="{ color: maValue.color }">{{ maValue.value == null ? '—' : formatMaValue(maValue.value) }}</span>
+          </div>
         </div>
       </div>
+
+      <MaSettingsDialog
+        v-model="ma.settingsVisible.value"
+        :lines="ma.lines.value"
+        :error="ma.error.value"
+        :saving="ma.saving.value"
+        @save="handleMaSettingsSave"
+      />
 
       <!-- 操作提示 -->
       <div v-if="!isEmpty" class="chart-hint">

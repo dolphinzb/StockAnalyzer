@@ -1,5 +1,6 @@
 import { readFileSync } from 'fs';
 import { describe, expect, it, vi } from 'vitest';
+import { DEFAULT_MA_CONFIG } from '../../shared/types';
 import {
   SCHEMAS,
   ValidationError,
@@ -135,6 +136,7 @@ describe('关键通道 schema', () => {
       trading: { morningStart: '09:30', morningEnd: '11:30', afternoonStart: '13:00', afternoonEnd: '15:00' },
       polling: { interval: 1 },
       api: { provider: 'sina', url: 'https://hq.sinajs.cn/list=' },
+      ma: DEFAULT_MA_CONFIG,
     };
     expect(() => validateArgs('config:set', SCHEMAS.configSet, [valid])).not.toThrow();
     expect(() => validateArgs('config:set', SCHEMAS.configSet, [{ polling: { interval: 1 } }])).toThrow(/config.trading/);
@@ -146,11 +148,29 @@ describe('关键通道 schema', () => {
       trading: { morningStart: '09:30', morningEnd: '11:30', afternoonStart: '13:00', afternoonEnd: '15:00' },
       polling: { interval: 1 },
       api: { provider: 'sina', url: '' },
+      ma: DEFAULT_MA_CONFIG,
     };
     expect(() => validateArgs('config:set', SCHEMAS.configSet, [valid])).not.toThrow();
     expect(() => validateArgs('config:set', SCHEMAS.configSet, [
       { ...valid, api: { provider: 'binance', url: '' } },
     ])).toThrow(/config.api.provider/);
+  });
+
+  it('config:set 校验 MA 配置：天数范围、重复、颜色与条数', () => {
+    const valid = {
+      trading: { morningStart: '09:30', morningEnd: '11:30', afternoonStart: '13:00', afternoonEnd: '15:00' },
+      polling: { interval: 1 },
+      api: { provider: 'sina', url: '' },
+      ma: DEFAULT_MA_CONFIG,
+    };
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [valid])).not.toThrow();
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [{ ...valid, ma: { lines: [{ period: 1, color: '#ffffff', visible: true }] } }])).toThrow(/config\.ma\.lines\[\]\.period/);
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [{ ...valid, ma: { lines: [
+      { period: 5, color: '#ffffff', visible: true },
+      { period: 5, color: '#000000', visible: true },
+    ] } }])).toThrow(/config\.ma\.lines: 天数不可重复/);
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [{ ...valid, ma: { lines: [{ period: 5, color: 'red', visible: true }] } }])).toThrow(/config\.ma\.lines\[\]\.color/);
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [{ ...valid, ma: { lines: Array.from({ length: 9 }, (_, i) => ({ period: i + 2, color: '#ffffff', visible: true })) } }])).toThrow(/config\.ma\.lines: 最多允许 8 项/);
   });
 
   it('position:get-records 拒绝负数 pageSize 并给缺省值', () => {

@@ -25,7 +25,7 @@ import { REGISTRY } from '../../shared/patterns';
 import type { CandlestickPatternCode, KlineData, PatternDirection, PatternHit, TradeRecord } from '../../shared/types';
 import PatternMultiSelect from '../components/PatternMultiSelect.vue';
 import MaLegend from '../components/MaLegend.vue';
-import MaSettingsDialog from '../components/MaSettingsDialog.vue';
+import IndicatorSettingsDialog from '../components/IndicatorSettingsDialog.vue';
 import { useKlineChart, type TooltipInfo } from '../composables/useKlineChart';
 import { useMaIndicator } from '../composables/useMaIndicator';
 import { getPricePrecision } from '../utils/formatPrice';
@@ -216,13 +216,14 @@ function handleMaToggle(periodValue: number): void {
   void ma.toggleLine(periodValue);
 }
 
-async function handleMaSettingsSave(lines: typeof ma.lines.value): Promise<void> {
-  const ok = await ma.saveLines(lines);
+async function handleIndicatorSettingsSave(config: typeof ma.config.value): Promise<void> {
+  const ok = await ma.saveIndicators(config);
   if (ok) ma.settingsVisible.value = false;
 }
 
-function formatMaValue(value: number): string {
-  return value.toFixed(2);
+function formatIndicatorValue(value: number | null, precision: 'price' | 'fixed2'): string {
+  if (value == null) return '—';
+  return value.toFixed(precision === 'price' ? getPricePrecision(store.currentStock?.stockCode ?? '') : 2);
 }
 
 watch(ma.series, (series) => {
@@ -477,13 +478,13 @@ onBeforeUnmount(() => {
           <div class="tooltip-date">{{ klineTooltipInfo.date }}</div>
           <div class="tooltip-row"><span>收盘价</span><span>{{ formatPrice(klineTooltipInfo.close) }}</span></div>
           <div
-            v-for="maValue in klineTooltipInfo.maValues"
-            v-show="maValue.value != null"
-            :key="maValue.period"
+            v-for="row in klineTooltipInfo.indicatorValues"
+            v-show="row.value != null"
+            :key="row.label"
             class="tooltip-row"
           >
-            <span :style="{ color: maValue.color }">MA{{ maValue.period }}</span>
-            <span :style="{ color: maValue.color }">{{ maValue.value == null ? '—' : formatMaValue(maValue.value) }}</span>
+            <span :style="{ color: row.color }">{{ row.label }}</span>
+            <span :style="{ color: row.color }">{{ formatIndicatorValue(row.value, row.precision) }}</span>
           </div>
         </div>
 
@@ -515,12 +516,12 @@ onBeforeUnmount(() => {
         💡 滚轮缩放 | 拖动平移 | 悬停形态标记查看详情
       </div>
 
-      <MaSettingsDialog
+      <IndicatorSettingsDialog
         v-model="ma.settingsVisible.value"
-        :lines="ma.lines.value"
+        :config="ma.config.value"
         :error="ma.error.value"
         :saving="ma.saving.value"
-        @save="handleMaSettingsSave"
+        @save="handleIndicatorSettingsSave"
       />
     </section>
   </div>

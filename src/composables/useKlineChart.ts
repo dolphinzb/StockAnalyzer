@@ -15,22 +15,38 @@
  */
 
 import { onUnmounted, ref, type Ref } from 'vue';
-import type { KlineData, KlinePeriod, MaSeries, MaTooltipValue, PatternDirection, PatternHit, TradeRecord } from '../../shared/types';
+import type {
+  IndicatorsConfig,
+  IndicatorDisplayValue,
+  KlineData,
+  KlinePeriod,
+  MaSeries,
+  PatternDirection,
+  PatternHit,
+  SubIndicatorType,
+  TradeRecord,
+} from '../../shared/types';
+import { DEFAULT_INDICATORS_CONFIG } from '../../shared/types';
+import type { IndicatorBundle, RsiSeriesItem } from '../../shared/indicators';
 import { getPricePrecision } from '../utils/formatPrice';
 import { token } from '../utils/designTokens';
 
 /** 绘制配置常量 */
 const CHART_CONFIG = {
-  /** 蜡烛图区域高度占比 */
+  /** 主图区域高度占比（无副图时与改造前一致） */
   CANDLE_AREA_RATIO: 0.7,
-  /** 成交量区域高度占比 */
+  /** 成交量区域高度占比（无副图时与改造前一致） */
   VOLUME_AREA_RATIO: 0.2,
-  /** 日期轴区域高度占比 */
-  DATE_AREA_RATIO: 0.1,
   /** 价格轴宽度（像素） */
   PRICE_AXIS_WIDTH: 70,
   /** 日期轴高度（像素） */
   DATE_AXIS_HEIGHT: 30,
+  /** 有副图时的区域权重：主图 / 成交量 / 每个副图 */
+  MAIN_WEIGHT: 6,
+  VOLUME_WEIGHT: 1.2,
+  SUB_PANE_WEIGHT: 2.4,
+  /** 副图固定 0~100 纵轴的参考线 */
+  SUB_PANE_REFERENCES: [20, 50, 80],
   /** 蜡烛宽度（像素） */
   CANDLE_WIDTH: 7,
   /** 蜡烛间距（像素） */
@@ -79,6 +95,61 @@ const CHART_CONFIG = {
   /** 拖动灵敏度（鼠标移动1px对应的数据偏移量） */
   DRAG_SENSITIVITY: 1,
 };
+
+/** 图表纵向分区（主图、成交量、若干副图、日期轴） */
+export interface ChartLayout {
+  mainTop: number;
+  mainHeight: number;
+  volumeTop: number;
+  volumeHeight: number;
+  panes: Array<{ top: number; height: number }>;
+  dateAxisTop: number;
+}
+
+/**
+ * 按副图数量计算纵向布局。
+ *
+ * - 无副图：沿用改造前比例（主图 70%、成交量 20%、日期轴固定 30px）
+ * - 有副图：日期轴固定 30px，其余高度按 6 : 1.2 : 2.4×N 权重分配
+ */
+export function computeLayout(height: number, subPaneCount: number): ChartLayout {
+  const dateAxisTop = Math.max(0, height - CHART_CONFIG.DATE_AXIS_HEIGHT);
+  const count = Math.max(0, Math.min(2, Math.floor(subPaneCount)));
+
+  if (count === 0) {
+    const mainBottom = height * CHART_CONFIG.CANDLE_AREA_RATIO;
+    return {
+      mainTop: CHART_CONFIG.PADDING_TOP,
+      mainHeight: Math.max(0, mainBottom - CHART_CONFIG.PADDING_TOP),
+      volumeTop: mainBottom,
+      volumeHeight: height * CHART_CONFIG.VOLUME_AREA_RATIO,
+      panes: [],
+      dateAxisTop,
+    };
+  }
+
+  const totalWeight = CHART_CONFIG.MAIN_WEIGHT + CHART_CONFIG.VOLUME_WEIGHT + count * CHART_CONFIG.SUB_PANE_WEIGHT;
+  const unit = dateAxisTop / totalWeight;
+  const mainBottom = unit * CHART_CONFIG.MAIN_WEIGHT;
+  const volumeTop = mainBottom;
+  const volumeHeight = unit * CHART_CONFIG.VOLUME_WEIGHT;
+  const panes: Array<{ top: number; height: number }> = [];
+  let top = volumeTop + volumeHeight;
+  for (let i = 0; i < count; i++) {
+    const paneHeight = unit * CHART_CONFIG.SUB_PANE_WEIGHT;
+    panes.push({ top, height: paneHeight });
+    top += paneHeight;
+  }
+
+  return {
+    mainTop: CHART_CONFIG.PADDING_TOP,
+    mainHeight: Math.max(0, mainBottom - CHART_CONFIG.PADDING_TOP),
+    volumeTop,
+    volumeHeight,
+    panes,
+    dateAxisTop,
+  };
+}
 
 /** tooltip 信息 */
 export interface TooltipInfo {
@@ -137,8 +208,8 @@ export interface KlineTooltipInfo {
   changePercent: number | null;
   /** 涨跌趋势（驱动着色：涨红/跌绿/平灰） */
   trend: 'up' | 'down' | 'flat';
-  /** 各条 MA 在命中 K 线上的值（顺序与配置一致） */
-  maValues: MaTooltipValue[];
+  /** 可见主图叠加指标（MA/BOLL）在命中 K 线上的值；副图指标值不进 tooltip */
+  indicatorValues: IndicatorDisplayValue[];
 }
 
 /**
@@ -175,7 +246,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     changeAmount: null,
     changePercent: null,
     trend: 'flat',
-    maValues: [],
+    indicatorValues: [],
   });
 
   /** 当前K线数据 */
@@ -196,8 +267,29 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
   let markerAreas: { x: number; y: number; radius: number; record: TradeRecord }[] = [];
   /** 形态标注区域缓存（用于 tooltip 检测，独立于交易标注） */
   let patternMarkerAreas: { x: number; y: number; radius: number; hit: PatternHit }[] = [];
-  /** 当前 MA 序列（来自 useMaIndicator，索引与 klineData 对齐） */
-  let maSeries: MaSeries[] = [];
+  /** 当前指标配置 */
+  let indicatorConfig: IndicatorsConfig = JSON.parse(JSON.stringify(DEFAULT_INDICATORS_CONFIG)) as IndicatorsConfig;
+  /** 当前指标序列（索引与 klineData 对齐） */
+  let indicatorSeries: IndicatorBundle = emptyBundle();
+  /** 图例取值索引：悬停 K 线优先，否则取可见窗口最后一根 */
+  const legendIndex = ref(0);
+  /** 各副图窗格顶部像素偏移（供图例定位） */
+  const paneTops = ref<number[]>([]);
+  /** 悬停命中的全局 K 线索引（未悬停为 null） */
+  let hoveredIndex: number | null = null;
+
+  function emptyBundle(): IndicatorBundle {
+    return { subPanes: [], ma: [], boll: null, macd: null, kdj: null, rsi: [] };
+  }
+
+  /** 当前实际可绘制的副图（按配置顺序，过滤掉没有序列的项） */
+  function activeSubPanes(): SubIndicatorType[] {
+    return indicatorSeries.subPanes.filter((type) => {
+      if (type === 'macd') return indicatorSeries.macd !== null;
+      if (type === 'kdj') return indicatorSeries.kdj !== null;
+      return indicatorSeries.rsi.length > 0;
+    });
+  }
 
   /**
    * 设置数据并触发重绘
@@ -215,16 +307,25 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     zoomLevel.value = 1.0;
     markerAreas = [];
     patternMarkerAreas = [];
-    // 换数据/周期/复权后清空旧 MA 序列，避免旧序列参与绘制与 tooltip，直到调用方推送新序列
-    maSeries = [];
-    // 重置K线数据tooltip状态（含旧 MA 值）
-    klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false, maValues: [] };
+    // 换数据/周期/复权后清空旧指标序列，避免旧序列参与绘制与 tooltip，直到调用方推送新序列
+    indicatorSeries = emptyBundle();
+    hoveredIndex = null;
+    // 重置K线数据tooltip状态（含旧指标值）
+    klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false, indicatorValues: [] };
     requestRedraw();
   }
 
-  /** 设置 MA 序列并触发重绘。series 索引与 klineData 对齐。 */
+  /** 设置指标配置与序列并触发重绘 */
+  function setIndicators(config: IndicatorsConfig, series: IndicatorBundle): void {
+    indicatorConfig = config;
+    indicatorSeries = series;
+    requestRedraw();
+  }
+
+  /** 兼容旧调用：只设置 MA 序列（形态扫描页等未迁移宿主） */
   function setMaSeries(series: MaSeries[]): void {
-    maSeries = series;
+    indicatorConfig = JSON.parse(JSON.stringify(DEFAULT_INDICATORS_CONFIG)) as IndicatorsConfig;
+    indicatorSeries = { ...emptyBundle(), ma: series };
     requestRedraw();
   }
 
@@ -308,7 +409,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
 
   /**
    * 主绘制函数
-   * 按顺序绘制：背景 → 坐标轴网格 → 蜡烛图 → 成交量 → 交易标注 → 坐标轴文字
+   * 按顺序绘制：背景 → 坐标轴网格 → 蜡烛图 → 主图叠加指标 → 成交量 → 标注 → 副图 → 坐标轴文字
    */
   function drawChart(): void {
     const canvas = canvasRef.value;
@@ -333,40 +434,53 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     // 无数据时显示提示
     if (klineData.length === 0) return;
 
-    // 计算各区域尺寸（可见窗口参数由绘制与命中检测共用的 getVisibleWindow() 计算，保证不错位）
     const chartWidth = width - CHART_CONFIG.PRICE_AXIS_WIDTH;
-    const candleAreaHeight = height * CHART_CONFIG.CANDLE_AREA_RATIO - CHART_CONFIG.PADDING_TOP;
-    const volumeAreaTop = candleAreaHeight + CHART_CONFIG.PADDING_TOP;
-    const volumeAreaHeight = height * CHART_CONFIG.VOLUME_AREA_RATIO;
-    const dateAxisTop = height - CHART_CONFIG.DATE_AXIS_HEIGHT;
+    const subPanes = activeSubPanes();
+    const layout = computeLayout(height, subPanes.length);
+    paneTops.value = subPanes.map((_, index) => layout.panes[index]?.top ?? 0);
 
     // 计算可见范围内的K线数据（根据缩放级别动态调整）
     const { startIdx, visibleCount, dynamicCandleStep } = getVisibleWindow();
     const endIdx = startIdx + visibleCount;
-    const visibleKlines = klineData.slice(Math.max(0, startIdx), endIdx);
+    const visibleStart = Math.max(0, startIdx);
+    const visibleKlines = klineData.slice(visibleStart, endIdx);
 
     if (visibleKlines.length === 0) return;
 
-    // 计算价格范围（可见 MA 值一并纳入，避免均线越出画布）
-    // 蜡烛价格只收集有限值：缺失/NaN/Infinity 不参与，避免污染价格轴
+    // 图例取值索引：悬停 K 线优先（且需在可见窗口内），否则取可见窗口最后一根
+    const lastVisibleIndex = Math.min(klineData.length - 1, visibleStart + visibleKlines.length - 1);
+    legendIndex.value = hoveredIndex !== null && hoveredIndex >= visibleStart && hoveredIndex <= lastVisibleIndex
+      ? hoveredIndex
+      : Math.max(0, lastVisibleIndex);
+
+    // 价格范围：蜡烛高低价 + 可见主图叠加指标（MA/BOLL）值，避免线越出画布
     const candlePrices: number[] = [];
     for (const k of visibleKlines) {
       for (const price of [k.low, k.high]) {
         if (price != null && Number.isFinite(price)) candlePrices.push(price);
       }
     }
-    const visibleMaValues: number[] = [];
-    for (const series of maSeries) {
+
+    const overlayValues: number[] = [];
+    for (const series of indicatorSeries.ma) {
       if (!series.visible) continue;
-      for (let i = Math.max(0, startIdx); i < endIdx; i++) {
+      for (let i = visibleStart; i < endIdx; i++) {
         const value = series.values[i];
-        if (value != null && Number.isFinite(value)) visibleMaValues.push(value);
+        if (value != null && Number.isFinite(value)) overlayValues.push(value);
       }
     }
-    // 蜡烛无有效价格但存在有效 MA 时，价格轴仍由 MA 决定；两者皆无则退化为 0 避免 Infinity/NaN
-    if (candlePrices.length === 0 && visibleMaValues.length === 0) candlePrices.push(0, 0);
-    const priceMin = Math.min(...candlePrices, ...visibleMaValues);
-    const priceMax = Math.max(...candlePrices, ...visibleMaValues);
+    if (indicatorSeries.boll) {
+      for (let i = visibleStart; i < endIdx; i++) {
+        for (const value of [indicatorSeries.boll.upper[i], indicatorSeries.boll.mid[i], indicatorSeries.boll.lower[i]]) {
+          if (value != null && Number.isFinite(value)) overlayValues.push(value);
+        }
+      }
+    }
+
+    // 蜡烛无有效价格但存在有效叠加指标时，价格轴仍由指标决定；两者皆无则退化为 0 避免 Infinity/NaN
+    if (candlePrices.length === 0 && overlayValues.length === 0) candlePrices.push(0, 0);
+    const priceMin = Math.min(...candlePrices, ...overlayValues);
+    const priceMax = Math.max(...candlePrices, ...overlayValues);
     const priceRange = priceMax - priceMin || 1;
     const pricePadding = priceRange * 0.05; // 上下留5%空白
     const adjustedPriceMin = priceMin - pricePadding;
@@ -377,63 +491,65 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     const volumeMax = Math.max(...visibleKlines.map(k => k.volume ?? 0)) || 1;
 
     // 绘制坐标轴网格线
-    drawGrid(ctx, chartWidth, candleAreaHeight, volumeAreaTop, dateAxisTop);
+    drawGrid(ctx, chartWidth, layout);
 
     // 绘制蜡烛图（使用动态步长）
-    drawCandles(ctx, visibleKlines, candleAreaHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
+    drawCandles(ctx, visibleKlines, layout.mainHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
 
-    // 绘制 MA 均线（叠加在蜡烛之上，位于成交量之前）
-    for (const series of maSeries) {
+    // 绘制 MA 均线与 BOLL（叠加在蜡烛之上，位于成交量之前）
+    for (const series of indicatorSeries.ma) {
       if (!series.visible) continue;
-      drawMaLine(ctx, series, Math.max(0, startIdx), visibleKlines.length, candleAreaHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
+      drawMaLine(ctx, series, visibleStart, visibleKlines.length, layout.mainHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
+    }
+    if (indicatorSeries.boll) {
+      drawBollLines(ctx, visibleStart, visibleKlines.length, layout.mainHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
     }
 
     // 绘制成交量柱状图（使用动态步长）
-    drawVolume(ctx, visibleKlines, volumeAreaTop, volumeAreaHeight, volumeMax, dynamicCandleStep);
+    drawVolume(ctx, visibleKlines, layout.volumeTop, layout.volumeHeight, volumeMax, dynamicCandleStep);
 
     // 绘制交易标注（使用动态步长；传入窗口起始索引用于周/月线归集判断）
-    drawTradeMarkers(ctx, visibleKlines, Math.max(0, startIdx), candleAreaHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
+    drawTradeMarkers(ctx, visibleKlines, visibleStart, layout.mainHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
 
     // 绘制形态标注（独立图层，使用与交易标注不同的图形与纵向偏移，避免视觉冲突）
-    drawPatternMarkers(ctx, visibleKlines, Math.max(0, startIdx), candleAreaHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
+    drawPatternMarkers(ctx, visibleKlines, visibleStart, layout.mainHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
+
+    // 绘制副图指标
+    const subPaneRanges = subPanes.map(type => paneRangeOf(type, visibleStart, visibleKlines.length));
+    drawSubPanes(ctx, subPanes, visibleStart, visibleKlines.length, layout, chartWidth, dynamicCandleStep, subPaneRanges);
 
     // 绘制坐标轴文字（使用动态步长）
-    drawAxisLabels(ctx, visibleKlines, chartWidth, height, candleAreaHeight, adjustedPriceMax, adjustedPriceRange, volumeAreaTop, volumeMax, dateAxisTop, dynamicCandleStep);
+    drawAxisLabels(ctx, visibleKlines, chartWidth, height, layout, adjustedPriceMax, adjustedPriceRange, volumeMax, dynamicCandleStep, subPanes, subPaneRanges);
   }
 
   /**
-   * 绘制坐标轴网格线
+   * 绘制坐标轴网格线与区域分隔线
    */
   function drawGrid(
     ctx: CanvasRenderingContext2D,
     chartWidth: number,
-    candleAreaHeight: number,
-    volumeAreaTop: number,
-    dateAxisTop: number
+    layout: ChartLayout
   ): void {
     ctx.strokeStyle = CHART_CONFIG.COLOR_AXIS;
     ctx.lineWidth = 0.5;
 
-    // 价格区域水平网格线（5条）
+    // 主图区域水平网格线（5条）
     for (let i = 0; i <= 4; i++) {
-      const y = CHART_CONFIG.PADDING_TOP + (candleAreaHeight * i) / 4;
+      const y = CHART_CONFIG.PADDING_TOP + (layout.mainHeight * i) / 4;
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(chartWidth, y);
       ctx.stroke();
     }
 
-    // 成交量区域顶部分隔线
-    ctx.beginPath();
-    ctx.moveTo(0, volumeAreaTop);
-    ctx.lineTo(chartWidth, volumeAreaTop);
-    ctx.stroke();
-
-    // 日期轴顶部分隔线
-    ctx.beginPath();
-    ctx.moveTo(0, dateAxisTop);
-    ctx.lineTo(chartWidth, dateAxisTop);
-    ctx.stroke();
+    // 主图 / 成交量 / 每个副图 / 日期轴的分隔线
+    const dividers = [layout.volumeTop, ...layout.panes.map(pane => pane.top), layout.dateAxisTop];
+    for (const y of dividers) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(chartWidth, y);
+      ctx.stroke();
+    }
   }
 
   /**
@@ -525,6 +641,275 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
       else { ctx.moveTo(x, y); penDown = true; }
     }
     ctx.stroke();
+  }
+
+  /** 十六进制颜色转 rgba，用于带宽填充 */
+  function withAlpha(color: string, alpha: number): string {
+    const match = /^#([0-9a-fA-F]{6})$/.exec(color);
+    if (!match) return color;
+    const value = parseInt(match[1], 16);
+    return `rgba(${(value >> 16) & 0xff}, ${(value >> 8) & 0xff}, ${value & 0xff}, ${alpha})`;
+  }
+
+  /** 绘制 BOLL：上下轨填充带 + 三条轨道线 */
+  function drawBollLines(
+    ctx: CanvasRenderingContext2D,
+    startIdx: number,
+    visibleCount: number,
+    mainHeight: number,
+    priceMin: number,
+    priceRange: number,
+    dynamicCandleStep: number
+  ): void {
+    const boll = indicatorSeries.boll;
+    if (!boll) return;
+
+    const toY = (value: number): number =>
+      CHART_CONFIG.PADDING_TOP + ((adjustedMax(priceMin, priceRange) - value) / priceRange) * mainHeight;
+    const toX = (index: number): number => index * dynamicCandleStep + dynamicCandleStep / 2;
+
+    // 填充带：先沿上轨正向，再沿下轨反向
+    const upperPoints: Array<{ x: number; y: number }> = [];
+    const lowerPoints: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < visibleCount; i++) {
+      const index = startIdx + i;
+      const upper = boll.upper[index];
+      const lower = boll.lower[index];
+      if (upper == null || lower == null || !Number.isFinite(upper) || !Number.isFinite(lower)) continue;
+      upperPoints.push({ x: toX(i), y: toY(upper) });
+      lowerPoints.push({ x: toX(i), y: toY(lower) });
+    }
+
+    const { mid: midColor, band: bandColor } = indicatorConfig.boll.colors;
+    if (upperPoints.length > 1) {
+      ctx.fillStyle = withAlpha(bandColor, 0.08);
+      ctx.beginPath();
+      ctx.moveTo(upperPoints[0].x, upperPoints[0].y);
+      for (const point of upperPoints.slice(1)) ctx.lineTo(point.x, point.y);
+      for (const point of lowerPoints.slice().reverse()) ctx.lineTo(point.x, point.y);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    const stroke = (values: Array<number | null>, color: string, width: number): void => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      let penDown = false;
+      for (let i = 0; i < visibleCount; i++) {
+        const value = values[startIdx + i];
+        if (value == null || !Number.isFinite(value)) { penDown = false; continue; }
+        const x = toX(i);
+        const y = toY(value);
+        if (penDown) ctx.lineTo(x, y);
+        else { ctx.moveTo(x, y); penDown = true; }
+      }
+      ctx.stroke();
+    };
+
+    stroke(boll.upper, bandColor, 1);
+    stroke(boll.lower, bandColor, 1);
+    stroke(boll.mid, midColor, 1.5);
+  }
+
+  /** 在副图窗格内绘制一组折线，遇 null 断笔 */
+  function strokePaneSeries(
+    ctx: CanvasRenderingContext2D,
+    values: ReadonlyArray<number | null>,
+    startIdx: number,
+    visibleCount: number,
+    dynamicCandleStep: number,
+    region: { top: number; height: number },
+    min: number,
+    max: number,
+    color: string,
+    lineWidth = 1.2
+  ): boolean {
+    const range = max - min || 1;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    ctx.beginPath();
+    let penDown = false;
+    let drawn = false;
+    for (let i = 0; i < visibleCount; i++) {
+      const value = values[startIdx + i];
+      if (value == null || !Number.isFinite(value)) { penDown = false; continue; }
+      const ratio = (max - value) / range;
+      const x = i * dynamicCandleStep + dynamicCandleStep / 2;
+      const y = region.top + ratio * region.height;
+      if (penDown) ctx.lineTo(x, y);
+      else { ctx.moveTo(x, y); penDown = true; }
+      drawn = true;
+    }
+    ctx.stroke();
+    return drawn;
+  }
+
+  /** 副图纵轴范围：MACD 以 0 为基准对称，KDJ/RSI 固定 0~100 */
+  function paneRangeOf(
+    type: SubIndicatorType,
+    startIdx: number,
+    visibleCount: number
+  ): { min: number; max: number } {
+    if (type !== 'macd' || !indicatorSeries.macd) return { min: 0, max: 100 };
+
+    const { dif, dea, hist } = indicatorSeries.macd;
+    let maxAbs = 0;
+    for (let i = 0; i < visibleCount; i++) {
+      const index = startIdx + i;
+      for (const value of [dif[index], dea[index], hist[index]]) {
+        if (value != null && Number.isFinite(value)) maxAbs = Math.max(maxAbs, Math.abs(value));
+      }
+    }
+    const bound = maxAbs > 0 ? maxAbs * 1.1 : 1;
+    return { min: -bound, max: bound };
+  }
+
+  /** 绘制副图窗格（按配置顺序） */
+  function drawSubPanes(
+    ctx: CanvasRenderingContext2D,
+    subPanes: SubIndicatorType[],
+    startIdx: number,
+    visibleCount: number,
+    layout: ChartLayout,
+    chartWidth: number,
+    dynamicCandleStep: number,
+    ranges: Array<{ min: number; max: number }>
+  ): void {
+    subPanes.forEach((type, index) => {
+      const region = layout.panes[index];
+      if (!region) return;
+
+      if (type === 'macd' && indicatorSeries.macd) {
+        drawMacdPane(ctx, region, startIdx, visibleCount, chartWidth, dynamicCandleStep, ranges[index]);
+        return;
+      }
+      if (type === 'kdj' && indicatorSeries.kdj) {
+        drawOscillatorPane(
+          ctx,
+          region,
+          startIdx,
+          visibleCount,
+          chartWidth,
+          dynamicCandleStep,
+          [
+            { values: indicatorSeries.kdj.k, color: indicatorConfig.kdj.colors.k },
+            { values: indicatorSeries.kdj.d, color: indicatorConfig.kdj.colors.d },
+            { values: indicatorSeries.kdj.j, color: indicatorConfig.kdj.colors.j },
+          ],
+        );
+        return;
+      }
+      if (type === 'rsi' && indicatorSeries.rsi.length > 0) {
+        drawOscillatorPane(
+          ctx,
+          region,
+          startIdx,
+          visibleCount,
+          chartWidth,
+          dynamicCandleStep,
+          indicatorSeries.rsi.map((item: RsiSeriesItem) => ({ values: item.values, color: item.color })),
+        );
+      }
+    });
+  }
+
+  /** MACD 窗格：0 轴、正负分色柱、DIF/DEA 两线 */
+  function drawMacdPane(
+    ctx: CanvasRenderingContext2D,
+    region: { top: number; height: number },
+    startIdx: number,
+    visibleCount: number,
+    chartWidth: number,
+    dynamicCandleStep: number,
+    range: { min: number; max: number }
+  ): void {
+    const macd = indicatorSeries.macd;
+    if (!macd) return;
+
+    const { min, max } = range;
+    const toY = (value: number): number => region.top + ((max - value) / (max - min)) * region.height;
+    const zeroY = toY(0);
+
+    // 0 轴
+    ctx.strokeStyle = CHART_CONFIG.COLOR_AXIS;
+    ctx.lineWidth = 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, zeroY);
+    ctx.lineTo(chartWidth, zeroY);
+    ctx.stroke();
+
+    // HIST 柱
+    const barWidth = dynamicCandleStep * 0.6;
+    const { histUp, histDown, dif, dea } = indicatorConfig.macd.colors;
+    for (let i = 0; i < visibleCount; i++) {
+      const value = macd.hist[startIdx + i];
+      if (value == null || !Number.isFinite(value)) continue;
+      const x = i * dynamicCandleStep + dynamicCandleStep / 2;
+      const y = toY(value);
+      ctx.fillStyle = value >= 0 ? histUp : histDown;
+      ctx.fillRect(x - barWidth / 2, Math.min(y, zeroY), barWidth, Math.max(1, Math.abs(zeroY - y)));
+    }
+
+    const drawnDif = strokePaneSeries(ctx, macd.dif, startIdx, visibleCount, dynamicCandleStep, region, min, max, dif);
+    const drawnDea = strokePaneSeries(ctx, macd.dea, startIdx, visibleCount, dynamicCandleStep, region, min, max, dea);
+
+    if (!drawnDif && !drawnDea) drawPanePlaceholder(ctx, region);
+  }
+
+  /** KDJ / RSI 窗格：固定 0~100 纵轴与 20/50/80 参考线 */
+  function drawOscillatorPane(
+    ctx: CanvasRenderingContext2D,
+    region: { top: number; height: number },
+    startIdx: number,
+    visibleCount: number,
+    chartWidth: number,
+    dynamicCandleStep: number,
+    lines: Array<{ values: ReadonlyArray<number | null>; color: string }>
+  ): void {
+    const toY = (value: number): number => region.top + ((100 - value) / 100) * region.height;
+
+    ctx.strokeStyle = CHART_CONFIG.COLOR_AXIS;
+    ctx.lineWidth = 0.5;
+    ctx.setLineDash([3, 3]);
+    for (const reference of CHART_CONFIG.SUB_PANE_REFERENCES) {
+      const y = toY(reference);
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(chartWidth, y);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // 裁剪到窗格内：KDJ 的 J 值可能超出 0~100，避免溢出到相邻窗格
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, region.top, chartWidth, region.height);
+    ctx.clip();
+
+    let drawn = false;
+    for (const line of lines) {
+      const result = strokePaneSeries(ctx, line.values, startIdx, visibleCount, dynamicCandleStep, region, 0, 100, line.color);
+      drawn = drawn || result;
+    }
+
+    ctx.restore();
+
+    if (!drawn) drawPanePlaceholder(ctx, region);
+  }
+
+  /** 副图无有效值时的占位提示 */
+  function drawPanePlaceholder(
+    ctx: CanvasRenderingContext2D,
+    region: { top: number; height: number }
+  ): void {
+    ctx.save();
+    ctx.fillStyle = CHART_CONFIG.COLOR_AXIS_TEXT;
+    ctx.font = '11px monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('—', 8, region.top + region.height / 2);
+    ctx.restore();
   }
 
   /**
@@ -796,21 +1181,20 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
   }
 
   /**
-   * 绘制坐标轴文字（价格轴、日期轴）
-   * @param dynamicCandleStep 动态蜡烛步长（根据缩放级别计算）
+   * 绘制坐标轴文字（价格轴、成交量轴、副图纵轴、日期轴）
    */
   function drawAxisLabels(
     ctx: CanvasRenderingContext2D,
     visibleKlines: KlineData[],
     chartWidth: number,
     _height: number,
-    candleAreaHeight: number,
+    layout: ChartLayout,
     priceMax: number,
     priceRange: number,
-    volumeAreaTop: number,
     volumeMax: number,
-    dateAxisTop: number,
-    dynamicCandleStep: number
+    dynamicCandleStep: number,
+    subPanes: SubIndicatorType[],
+    ranges: Array<{ min: number; max: number }>
   ): void {
     ctx.fillStyle = CHART_CONFIG.COLOR_AXIS_TEXT;
     ctx.font = '11px monospace';
@@ -822,13 +1206,29 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     ctx.textAlign = 'left';
     for (let i = 0; i <= 4; i++) {
       const price = priceMax - (priceRange * i) / 4;
-      const y = CHART_CONFIG.PADDING_TOP + (candleAreaHeight * i) / 4;
+      const y = CHART_CONFIG.PADDING_TOP + (layout.mainHeight * i) / 4;
       ctx.fillText(price.toFixed(pricePrecision), chartWidth + 5, y + 4);
     }
 
     // 成交量轴标签
-    ctx.fillText(formatVolume(volumeMax), chartWidth + 5, volumeAreaTop + 12);
-    ctx.fillText('0', chartWidth + 5, volumeAreaTop + _height * CHART_CONFIG.VOLUME_AREA_RATIO - 5);
+    ctx.fillText(formatVolume(volumeMax), chartWidth + 5, layout.volumeTop + 12);
+    ctx.fillText('0', chartWidth + 5, layout.volumeTop + layout.volumeHeight - 5);
+
+    // 副图纵轴刻度（与绘制共用同一范围）
+    subPanes.forEach((type, index) => {
+      const region = layout.panes[index];
+      const range = ranges[index];
+      if (!region || !range) return;
+      if (type === 'macd') {
+        ctx.fillText(range.max.toFixed(2), chartWidth + 5, region.top + 10);
+        ctx.fillText('0', chartWidth + 5, region.top + region.height / 2 + 4);
+        ctx.fillText(range.min.toFixed(2), chartWidth + 5, region.top + region.height - 4);
+        return;
+      }
+      ctx.fillText('100', chartWidth + 5, region.top + 10);
+      ctx.fillText('50', chartWidth + 5, region.top + region.height / 2 + 4);
+      ctx.fillText('0', chartWidth + 5, region.top + region.height - 4);
+    });
 
     // 日期轴标签（底部，每隔若干条显示一个日期）
     ctx.textAlign = 'center';
@@ -840,7 +1240,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
       const formatted = currentPeriod === 'm'
         ? (dateStr.length >= 7 ? dateStr.slice(0, 7) : dateStr)
         : (dateStr.length >= 10 ? dateStr.slice(5, 10) : dateStr);
-      ctx.fillText(formatted, x, dateAxisTop + 18);
+      ctx.fillText(formatted, x, layout.dateAxisTop + 18);
     }
   }
 
@@ -895,6 +1295,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     dragStartX = event.clientX;
     dragStartOffset = offsetX.value;
     // 开始拖动时隐藏tooltip，避免平移过程中tooltip停留或闪烁
+    hoveredIndex = null;
     tooltipInfo.value = { ...tooltipInfo.value, visible: false };
     klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false };
     // 改变鼠标样式
@@ -953,6 +1354,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     const mouseX = event.clientX - rect.left;
     const mouseY = event.clientY - rect.top;
     const { chartWidth } = getVisibleWindow();
+    const previousHover = hoveredIndex;
 
     // 统一锚定策略（与K线数据tooltip一致）：水平锚定悬停蜡烛/标注中心X并钳制防溢出，
     // 垂直取鼠标Y，方向按鼠标处于图表上下半区确定；保证两类tooltip与鼠标位置关系一致、切换不跳变
@@ -979,7 +1381,9 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
           patternStrength: hit.strength,
         };
         // 命中标注时隐藏K线数据tooltip（两类tooltip互斥）
+        hoveredIndex = null;
         klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false };
+        if (previousHover !== null) requestRedraw();
         return;
       }
     }
@@ -1000,7 +1404,9 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
           holdingCount: area.record.holdingCount,
         };
         // 命中标注时隐藏K线数据tooltip（两类tooltip互斥）
+        hoveredIndex = null;
         klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false };
+        if (previousHover !== null) requestRedraw();
         return;
       }
     }
@@ -1010,12 +1416,17 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     if (klineHit) {
       klineTooltipInfo.value = klineHit;
       tooltipInfo.value = { ...tooltipInfo.value, visible: false };
+      // 图例跟随悬停 K 线，仅在悬停索引变化时重绘
+      if (previousHover !== hoveredIndex) requestRedraw();
       return;
     }
 
     // 都没有命中则隐藏（保证任一时刻只显示一个tooltip）
+    hoveredIndex = null;
     tooltipInfo.value = { ...tooltipInfo.value, visible: false };
     klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false };
+    // 图例值回落到可见窗口最后一根
+    if (previousHover !== null) requestRedraw();
   }
 
   /**
@@ -1055,12 +1466,8 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     const trend: KlineTooltipInfo['trend'] =
       changeAmount == null ? 'flat' : changeAmount > 0 ? 'up' : changeAmount < 0 ? 'down' : 'flat';
 
-    const maValues: MaTooltipValue[] = maSeries
-      .filter(series => series.visible)
-      .map(series => {
-        const value = series.values[dataIndex];
-        return { period: series.period, color: series.color, value: value != null && Number.isFinite(value) ? value : null };
-      });
+    // 悬停索引：图例与 tooltip 共用
+    hoveredIndex = dataIndex;
 
     // 锚点X锚定蜡烛中心并钳制在有效范围内，防止tooltip被容器左右边缘裁剪
     const candleCenterX = mouseIndex * dynamicCandleStep + dynamicCandleStep / 2;
@@ -1080,8 +1487,47 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
       changeAmount,
       changePercent,
       trend,
-      maValues,
+      indicatorValues: buildTooltipIndicatorValues(dataIndex),
     };
+  }
+
+  /**
+   * 组装 tooltip 中的主图叠加指标值：
+   * MA 按配置顺序，BOLL 三条轨道；副图指标不进入 tooltip。
+   */
+  function buildTooltipIndicatorValues(index: number): IndicatorDisplayValue[] {
+    const values: IndicatorDisplayValue[] = [];
+
+    for (const series of indicatorSeries.ma) {
+      if (!series.visible) continue;
+      const value = series.values[index];
+      values.push({
+        label: `MA${series.period}`,
+        color: series.color,
+        value: value != null && Number.isFinite(value) ? value : null,
+        precision: 'price',
+      });
+    }
+
+    const boll = indicatorSeries.boll;
+    if (boll && indicatorConfig.boll.visible) {
+      const entries: Array<{ label: string; series: Array<number | null>; color: string }> = [
+        { label: 'BOLL上轨', series: boll.upper, color: indicatorConfig.boll.colors.band },
+        { label: 'BOLL中轨', series: boll.mid, color: indicatorConfig.boll.colors.mid },
+        { label: 'BOLL下轨', series: boll.lower, color: indicatorConfig.boll.colors.band },
+      ];
+      for (const entry of entries) {
+        const value = entry.series[index];
+        values.push({
+          label: entry.label,
+          color: entry.color,
+          value: value != null && Number.isFinite(value) ? value : null,
+          precision: 'price',
+        });
+      }
+    }
+
+    return values;
   }
 
   /**
@@ -1137,11 +1583,14 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
    */
   function onMouseLeave(): void {
     isDragging = false;
+    hoveredIndex = null;
     tooltipInfo.value = { ...tooltipInfo.value, visible: false };
     klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false };
     if (canvasRef.value) {
       canvasRef.value.style.cursor = 'grab';
     }
+    // 图例回落到可见窗口最后一根
+    requestRedraw();
   }
 
   /**
@@ -1153,16 +1602,19 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
       rafId = null;
     }
     klineData = [];
-    maSeries = [];
+    indicatorSeries = emptyBundle();
+    indicatorConfig = JSON.parse(JSON.stringify(DEFAULT_INDICATORS_CONFIG)) as IndicatorsConfig;
     tradeRecords = [];
     markerAreas = [];
     // 清理形态标注状态（避免组件卸载后悬空引用）
     patternHits = [];
     patternMarkerAreas = [];
+    hoveredIndex = null;
+    paneTops.value = [];
     // 重置缩放级别
     zoomLevel.value = 1.0;
     // 重置K线数据tooltip状态
-    klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false, maValues: [] };
+    klineTooltipInfo.value = { ...klineTooltipInfo.value, visible: false, indicatorValues: [] };
   }
 
   // 组件卸载时自动清理
@@ -1175,7 +1627,12 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     zoomLevel,
     tooltipInfo,
     klineTooltipInfo,
+    /** 图例取值索引（悬停 K 线，无悬停为可见窗口最后一根） */
+    legendIndex,
+    /** 各副图窗格顶部像素偏移 */
+    paneTops,
     setData,
+    setIndicators,
     setMaSeries,
     setPatternMarkers,
     clearPatternMarkers,

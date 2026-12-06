@@ -2,17 +2,13 @@
 /**
  * K线查看页：从全市场行情库 market_data.db 读取任意证券的历史 K 线。
  * 只调用 market:securities:list（选股）与 market:kline:query（图表），不触发行情同步。
+ * 图表渲染、缩放平移、tooltip 与指标能力由共享组件 KlineChartPanel 承担。
  */
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
-import { useKlineChart } from '../composables/useKlineChart';
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useNavigation } from '../composables/useNavigation';
-import { useMaIndicator } from '../composables/useMaIndicator';
-import MaLegend from '../components/MaLegend.vue';
-import MaSettingsDialog from '../components/MaSettingsDialog.vue';
-import { getPricePrecision } from '../utils/formatPrice';
+import KlineChartPanel from '../components/KlineChartPanel.vue';
 import type {
   KlineData,
-  KlinePeriod,
   MarketDataAPI,
   MarketKlineAdjust,
   MarketKlineBar,
@@ -55,36 +51,14 @@ const loading = ref(false);
 const error = ref<string | null>(null);
 const hasChart = ref(false);
 const isEmpty = ref(false);
-
-const canvasRef = ref<HTMLCanvasElement | null>(null);
-const klineChart = useKlineChart(canvasRef);
-/** 顶层引用供模板自动解包（ composable 内部 ref 不会在嵌套对象上自动解包） */
-const klineTooltipInfo = klineChart.klineTooltipInfo;
-const ma = useMaIndicator();
-
-const pricePrecision = computed(() =>
-  selected.value ? getPricePrecision(selected.value.code) : 2
-);
+/** 当前 K 线数据（交给共享图表组件渲染） */
+const klines = ref<KlineData[]>([]);
 
 let searchSeq = 0;
 let klineSeq = 0;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-function formatPrice(value: number): string {
-  return value.toFixed(pricePrecision.value);
-}
-
-function formatChange(value: number): string {
-  const sign = value > 0 ? '+' : value < 0 ? '-' : '';
-  return `${sign}${Math.abs(value).toFixed(pricePrecision.value)}`;
-}
-
-function formatPercent(value: number): string {
-  const sign = value > 0 ? '+' : value < 0 ? '-' : '';
-  return `${sign}${Math.abs(value).toFixed(pricePrecision.value)}%`;
-}
-
-/** 主进程返回的统一结构映射为现有 Canvas 图表所需结构 */
+/** 主进程返回的统一结构映射为图表所需结构 */
 function toKlineData(bars: MarketKlineBar[], stockCode: string): KlineData[] {
   return bars.map((bar, index) => ({
     id: index + 1,
@@ -178,13 +152,11 @@ async function loadKline(): Promise<void> {
     isEmpty.value = bars.length === 0;
     if (bars.length === 0) {
       hasChart.value = false;
-      klineChart.destroy();
+      klines.value = [];
       return;
     }
     await nextTick();
-    const klines = toKlineData(bars, security.code);
-    klineChart.setData(klines, [], period.value as KlinePeriod);
-    ma.recompute(klines);
+    klines.value = toKlineData(bars, security.code);
     hasChart.value = true;
   } catch (caught) {
     if (seq !== klineSeq) {
@@ -204,27 +176,6 @@ function switchPeriod(next: MarketKlinePeriod): void {
 
 function switchAdjust(next: MarketKlineAdjust): void {
   adjust.value = next;
-}
-
-function handleMaToggle(periodValue: number): void {
-  void ma.toggleLine(periodValue);
-}
-
-async function handleMaSettingsSave(lines: typeof ma.lines.value): Promise<void> {
-  const ok = await ma.saveLines(lines);
-  if (ok) ma.settingsVisible.value = false;
-}
-
-function formatMaValue(value: number): string {
-  return value.toFixed(2);
-}
-
-watch(ma.series, (series) => {
-  if (hasChart.value) klineChart.setMaSeries(series);
-}, { immediate: true });
-
-function handleMouseMove(event: MouseEvent): void {
-  klineChart.onMouseMove(event);
 }
 
 /** 从其他页面带代码进入时，按代码解析证券名称并自动加载 */
@@ -273,7 +224,6 @@ onBeforeUnmount(() => {
     clearTimeout(debounceTimer);
     debounceTimer = null;
   }
-  klineChart.destroy();
 });
 </script>
 
@@ -365,66 +315,14 @@ onBeforeUnmount(() => {
         <span>暂无该周期/复权 K 线数据</span>
       </div>
 
-      <canvas
-        v-show="hasChart && !isEmpty && !error"
-        ref="canvasRef"
-        class="kline-canvas"
-        @mousedown="klineChart.onMouseDown"
-        @mousemove="handleMouseMove"
-        @mouseup="klineChart.onMouseUp"
-        @mouseleave="klineChart.onMouseLeave"
-        @wheel="klineChart.onWheel"
-      ></canvas>
-
-      <MaLegend
+      <KlineChartPanel
         v-if="hasChart && !isEmpty && !error"
-        :series="ma.series.value"
-        @toggle="handleMaToggle"
-        @settings="ma.openSettings"
+        :klines="klines"
+        :period="period"
+        :stock-code="selected?.code ?? ''"
+        height-mode="auto"
       />
-
-      <div
-        v-if="klineTooltipInfo.visible"
-        class="kline-tooltip"
-        :class="[`placement-${klineTooltipInfo.placement}`, `trend-${klineTooltipInfo.trend}`]"
-        :style="{ left: klineTooltipInfo.x + 'px', top: klineTooltipInfo.y + 'px' }"
-      >
-        <div class="tooltip-date">{{ klineTooltipInfo.date }}</div>
-        <div class="tooltip-row"><span>最高价</span><span>{{ formatPrice(klineTooltipInfo.high) }}</span></div>
-        <div class="tooltip-row"><span>最低价</span><span>{{ formatPrice(klineTooltipInfo.low) }}</span></div>
-        <div class="tooltip-row"><span>开盘价</span><span>{{ formatPrice(klineTooltipInfo.open) }}</span></div>
-        <div class="tooltip-row"><span>收盘价</span><span>{{ formatPrice(klineTooltipInfo.close) }}</span></div>
-        <div class="tooltip-row">
-          <span>涨跌幅</span>
-          <span class="trend-value">
-            {{ klineTooltipInfo.changePercent == null ? '—' : formatPercent(klineTooltipInfo.changePercent) }}
-          </span>
-        </div>
-        <div class="tooltip-row">
-          <span>涨跌额</span>
-          <span class="trend-value">
-            {{ klineTooltipInfo.changeAmount == null ? '—' : formatChange(klineTooltipInfo.changeAmount) }}
-          </span>
-        </div>
-        <div
-          v-for="maValue in klineTooltipInfo.maValues"
-          v-show="maValue.value != null"
-          :key="maValue.period"
-          class="tooltip-row"
-        >
-          <span :style="{ color: maValue.color }">MA{{ maValue.period }}</span>
-          <span :style="{ color: maValue.color }">{{ maValue.value == null ? '—' : formatMaValue(maValue.value) }}</span>
-        </div>
-      </div>
     </div>
-
-    <MaSettingsDialog
-      v-model="ma.settingsVisible.value"
-      :lines="ma.lines.value"
-      :error="ma.error.value"
-      :saving="ma.saving.value"
-      @save="handleMaSettingsSave"
-    />
 
     <div v-if="hasChart && !isEmpty && !error" class="chart-hint">滚轮缩放 | 拖动平移</div>
   </div>
@@ -557,12 +455,6 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
-.kline-canvas {
-  width: 100%;
-  height: 100%;
-  cursor: grab;
-}
-
 .chart-overlay {
   position: absolute;
   inset: 0;
@@ -592,42 +484,6 @@ onBeforeUnmount(() => {
 
 @keyframes spin {
   to { transform: rotate(360deg); }
-}
-
-.kline-tooltip {
-  position: absolute;
-  background: var(--chart-tooltip-bg);
-  color: var(--text-on-color);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-md);
-  font-size: var(--font-size-xs);
-  pointer-events: none;
-  z-index: 10;
-  white-space: nowrap;
-  transform: translate(-50%, calc(-100% - 14px));
-
-  &.placement-bottom {
-    transform: translate(-50%, 14px);
-  }
-
-  .tooltip-date {
-    font-weight: 600;
-    margin-bottom: var(--space-1);
-    color: var(--bg-tertiary);
-  }
-
-  .tooltip-row {
-    display: flex;
-    justify-content: space-between;
-    gap: var(--space-4);
-    font-size: var(--font-size-xs);
-    line-height: 1.7;
-    color: var(--border-color-strong);
-  }
-
-  &.trend-up .trend-value { color: var(--color-profit); }
-  &.trend-down .trend-value { color: var(--color-loss); }
-  &.trend-flat .trend-value { color: var(--text-tertiary); }
 }
 
 .chart-hint {

@@ -3,8 +3,20 @@ import log from 'electron-log';
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { basename, join } from 'path';
 import { SqliteDatabase, type DatabaseLike, type SqlValue } from './sqliteEngine';
-import type { AddTradeResult, AppConfig, MaConfig, MaLineConfig, QuoteProviderId } from '../shared/types';
-import { DEFAULT_MA_CONFIG, getQuoteEndpoint } from '../shared/types';
+import type {
+  AddTradeResult,
+  AppConfig,
+  BollConfig,
+  IndicatorsConfig,
+  KdjConfig,
+  MacdConfig,
+  MaConfig,
+  MaLineConfig,
+  QuoteProviderId,
+  RsiConfig,
+  SubIndicatorType,
+} from '../shared/types';
+import { DEFAULT_INDICATORS_CONFIG, DEFAULT_MA_CONFIG, getQuoteEndpoint } from '../shared/types';
 import { getUserVersion, getPendingMigrations, runMigrations } from './migrations';
 import { recalculateBalancesFrom } from './services/fundService';
 import {
@@ -88,10 +100,10 @@ export const DEFAULT_CONFIG: AppConfig = {
     interval: 1,
   },
   api: normalizeApiConfig('sina'),
-  ma: { lines: DEFAULT_MA_LINES.map((line) => ({ ...line })) },
+  indicators: JSON.parse(JSON.stringify(DEFAULT_INDICATORS_CONFIG)) as IndicatorsConfig,
 };
 
-/** 深拷贝默认配置，避免调用方改写与 DEFAULT_CONFIG 共享的引用（含 ma/api/trading/polling 子对象） */
+/** 深拷贝默认配置，避免调用方改写与 DEFAULT_CONFIG 共享的引用（含 indicators/api/trading/polling 子对象） */
 const cloneDefaultConfig = (): AppConfig => JSON.parse(JSON.stringify(DEFAULT_CONFIG)) as AppConfig;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -122,6 +134,129 @@ function normalizeMaConfig(value: unknown): MaConfig {
   return { lines: lines.length > 0 ? lines : DEFAULT_MA_LINES.map((line) => ({ ...line })) };
 }
 
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+const SUB_INDICATOR_TYPES: SubIndicatorType[] = ['macd', 'kdj', 'rsi'];
+
+function integerOr(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
+function numberOr(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max ? value : fallback;
+}
+
+function colorOr(value: unknown, fallback: string): string {
+  return typeof value === 'string' && HEX_COLOR.test(value) ? value : fallback;
+}
+
+function normalizeBollConfig(value: unknown): BollConfig {
+  const defaults = DEFAULT_INDICATORS_CONFIG.boll;
+  const source = isRecord(value) ? value : {};
+  const colors = isRecord(source.colors) ? source.colors : {};
+  return {
+    visible: typeof source.visible === 'boolean' ? source.visible : defaults.visible,
+    period: integerOr(source.period, 2, 250, defaults.period),
+    multiplier: numberOr(source.multiplier, 0.1, 5, defaults.multiplier),
+    colors: {
+      mid: colorOr(colors.mid, defaults.colors.mid),
+      band: colorOr(colors.band, defaults.colors.band),
+    },
+  };
+}
+
+function normalizeMacdConfig(value: unknown): MacdConfig {
+  const defaults = DEFAULT_INDICATORS_CONFIG.macd;
+  const source = isRecord(value) ? value : {};
+  const colors = isRecord(source.colors) ? source.colors : {};
+  let fast = integerOr(source.fast, 2, 200, defaults.fast);
+  let slow = integerOr(source.slow, 3, 300, defaults.slow);
+  if (fast >= slow) {
+    fast = defaults.fast;
+    slow = defaults.slow;
+  }
+  return {
+    fast,
+    slow,
+    signal: integerOr(source.signal, 2, 100, defaults.signal),
+    colors: {
+      dif: colorOr(colors.dif, defaults.colors.dif),
+      dea: colorOr(colors.dea, defaults.colors.dea),
+      histUp: colorOr(colors.histUp, defaults.colors.histUp),
+      histDown: colorOr(colors.histDown, defaults.colors.histDown),
+    },
+  };
+}
+
+function normalizeKdjConfig(value: unknown): KdjConfig {
+  const defaults = DEFAULT_INDICATORS_CONFIG.kdj;
+  const source = isRecord(value) ? value : {};
+  const colors = isRecord(source.colors) ? source.colors : {};
+  return {
+    period: integerOr(source.period, 2, 200, defaults.period),
+    kPeriod: integerOr(source.kPeriod, 2, 100, defaults.kPeriod),
+    dPeriod: integerOr(source.dPeriod, 2, 100, defaults.dPeriod),
+    colors: {
+      k: colorOr(colors.k, defaults.colors.k),
+      d: colorOr(colors.d, defaults.colors.d),
+      j: colorOr(colors.j, defaults.colors.j),
+    },
+  };
+}
+
+function normalizeRsiConfig(value: unknown): RsiConfig {
+  const defaults = DEFAULT_INDICATORS_CONFIG.rsi;
+  const source = isRecord(value) ? value : {};
+  const rawPeriods = Array.isArray(source.periods) ? source.periods : [];
+  const periods: number[] = [];
+  for (const item of rawPeriods) {
+    if (typeof item !== 'number' || !Number.isInteger(item) || item < 2 || item > 250) continue;
+    if (periods.includes(item)) continue;
+    periods.push(item);
+    if (periods.length === 3) break;
+  }
+
+  const finalPeriods = periods.length > 0 ? periods : [...defaults.periods];
+  const rawColors = Array.isArray(source.colors) ? source.colors : [];
+  const colors = finalPeriods.map((_, index) =>
+    colorOr(rawColors[index], defaults.colors[index] ?? defaults.colors[defaults.colors.length - 1]),
+  );
+  return { periods: finalPeriods, colors };
+}
+
+function normalizeSubPanes(value: unknown): SubIndicatorType[] {
+  const candidates = Array.isArray(value) ? value : DEFAULT_INDICATORS_CONFIG.subPanes;
+  const panes: SubIndicatorType[] = [];
+  for (const item of candidates) {
+    if (!SUB_INDICATOR_TYPES.includes(item as SubIndicatorType)) continue;
+    const typed = item as SubIndicatorType;
+    if (panes.includes(typed)) continue;
+    panes.push(typed);
+    if (panes.length === 2) break;
+  }
+  return panes;
+}
+
+/**
+ * 归一化指标配置。
+ *
+ * - `indicators` 缺失时用旧版 `ma.lines` 迁移 MA，其余指标取默认值
+ * - 逐字段范围校验，坏值回落默认值
+ * - 副图最多 2 个且不重复；副图顺序即窗格顺序
+ */
+function normalizeIndicatorsConfig(raw: unknown, legacyMa: unknown): IndicatorsConfig {
+  const source = isRecord(raw) ? raw : {};
+  const maSource = isRecord(source.ma) ? source.ma : legacyMa;
+  return {
+    ma: normalizeMaConfig(maSource),
+    boll: normalizeBollConfig(source.boll),
+    macd: normalizeMacdConfig(source.macd),
+    kdj: normalizeKdjConfig(source.kdj),
+    rsi: normalizeRsiConfig(source.rsi),
+    subPanes: normalizeSubPanes(source.subPanes),
+    version: 1,
+  };
+}
+
 /**
  * 把库内读出的配置与默认值逐字段合并。
  * 坏值（缺字段、类型错误、非法枚举）一律回落到默认值，避免后续流程拿到畸形对象。
@@ -131,7 +266,6 @@ export function mergeWithDefaultConfig(raw: unknown): AppConfig {
   const trading = isRecord(source.trading) ? source.trading : {};
   const polling = isRecord(source.polling) ? source.polling : {};
   const api = isRecord(source.api) ? source.api : {};
-  const ma = normalizeMaConfig(source.ma);
 
   const timeOr = (value: unknown, fallback: string): string =>
     typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : fallback;
@@ -150,7 +284,8 @@ export function mergeWithDefaultConfig(raw: unknown): AppConfig {
     },
     // url 一律由 provider 派生，库中的历史地址（如东财单只端点）在读取时被纠正
     api: normalizeApiConfig(api.provider),
-    ma,
+    // 旧配置只有 ma 段时由 normalizeIndicatorsConfig 迁移为 indicators.ma
+    indicators: normalizeIndicatorsConfig(source.indicators, source.ma),
   };
 }
 
@@ -333,8 +468,12 @@ export function saveConfig(config: AppConfig, target?: Database): boolean {
   }
 
   try {
-    // 落盘前再次归一化：渲染层提交的 api.url 一律不生效
-    const normalized: AppConfig = { ...config, api: normalizeApiConfig(config.api?.provider) };
+    // 落盘前再次归一化：渲染层提交的 api.url 一律不生效，指标配置按范围重新收敛
+    const normalized: AppConfig = {
+      ...config,
+      api: normalizeApiConfig(config.api?.provider),
+      indicators: normalizeIndicatorsConfig(config.indicators, undefined),
+    };
     const configJson = JSON.stringify(normalized);
     execute("UPDATE config SET value = ?, updated_at = ? WHERE key = 'app_config'", [
       configJson,

@@ -1,6 +1,6 @@
 import { readFileSync } from 'fs';
 import { describe, expect, it, vi } from 'vitest';
-import { DEFAULT_MA_CONFIG } from '../../shared/types';
+import { DEFAULT_INDICATORS_CONFIG } from '../../shared/types';
 import {
   SCHEMAS,
   ValidationError,
@@ -136,7 +136,7 @@ describe('关键通道 schema', () => {
       trading: { morningStart: '09:30', morningEnd: '11:30', afternoonStart: '13:00', afternoonEnd: '15:00' },
       polling: { interval: 1 },
       api: { provider: 'sina', url: 'https://hq.sinajs.cn/list=' },
-      ma: DEFAULT_MA_CONFIG,
+      indicators: DEFAULT_INDICATORS_CONFIG,
     };
     expect(() => validateArgs('config:set', SCHEMAS.configSet, [valid])).not.toThrow();
     expect(() => validateArgs('config:set', SCHEMAS.configSet, [{ polling: { interval: 1 } }])).toThrow(/config.trading/);
@@ -148,7 +148,7 @@ describe('关键通道 schema', () => {
       trading: { morningStart: '09:30', morningEnd: '11:30', afternoonStart: '13:00', afternoonEnd: '15:00' },
       polling: { interval: 1 },
       api: { provider: 'sina', url: '' },
-      ma: DEFAULT_MA_CONFIG,
+      indicators: DEFAULT_INDICATORS_CONFIG,
     };
     expect(() => validateArgs('config:set', SCHEMAS.configSet, [valid])).not.toThrow();
     expect(() => validateArgs('config:set', SCHEMAS.configSet, [
@@ -161,16 +161,53 @@ describe('关键通道 schema', () => {
       trading: { morningStart: '09:30', morningEnd: '11:30', afternoonStart: '13:00', afternoonEnd: '15:00' },
       polling: { interval: 1 },
       api: { provider: 'sina', url: '' },
-      ma: DEFAULT_MA_CONFIG,
+      indicators: DEFAULT_INDICATORS_CONFIG,
     };
+    const withMa = (lines: unknown) => ({
+      ...valid,
+      indicators: { ...DEFAULT_INDICATORS_CONFIG, ma: { lines } },
+    });
     expect(() => validateArgs('config:set', SCHEMAS.configSet, [valid])).not.toThrow();
-    expect(() => validateArgs('config:set', SCHEMAS.configSet, [{ ...valid, ma: { lines: [{ period: 1, color: '#ffffff', visible: true }] } }])).toThrow(/config\.ma\.lines\[\]\.period/);
-    expect(() => validateArgs('config:set', SCHEMAS.configSet, [{ ...valid, ma: { lines: [
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [withMa([{ period: 1, color: '#ffffff', visible: true }])])).toThrow(/config\.indicators\.ma\.lines\[\]\.period/);
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [withMa([
       { period: 5, color: '#ffffff', visible: true },
       { period: 5, color: '#000000', visible: true },
-    ] } }])).toThrow(/config\.ma\.lines: 天数不可重复/);
-    expect(() => validateArgs('config:set', SCHEMAS.configSet, [{ ...valid, ma: { lines: [{ period: 5, color: 'red', visible: true }] } }])).toThrow(/config\.ma\.lines\[\]\.color/);
-    expect(() => validateArgs('config:set', SCHEMAS.configSet, [{ ...valid, ma: { lines: Array.from({ length: 9 }, (_, i) => ({ period: i + 2, color: '#ffffff', visible: true })) } }])).toThrow(/config\.ma\.lines: 最多允许 8 项/);
+    ])])).toThrow(/config\.indicators\.ma\.lines: 天数不可重复/);
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [withMa([{ period: 5, color: 'red', visible: true }])])).toThrow(/config\.indicators\.ma\.lines\[\]\.color/);
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [withMa(Array.from({ length: 9 }, (_, i) => ({ period: i + 2, color: '#ffffff', visible: true })))])).toThrow(/config\.indicators\.ma\.lines: 最多允许 8 项/);
+  });
+
+  it('config:set 校验指标参数：MACD 快慢顺序、RSI 重复周期、副图上限', () => {
+    const valid = {
+      trading: { morningStart: '09:30', morningEnd: '11:30', afternoonStart: '13:00', afternoonEnd: '15:00' },
+      polling: { interval: 1 },
+      api: { provider: 'sina', url: '' },
+      indicators: DEFAULT_INDICATORS_CONFIG,
+    };
+    const withIndicators = (patch: Record<string, unknown>) => ({
+      ...valid,
+      indicators: { ...DEFAULT_INDICATORS_CONFIG, ...patch },
+    });
+
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [
+      withIndicators({ macd: { ...DEFAULT_INDICATORS_CONFIG.macd, fast: 30, slow: 20 } }),
+    ])).toThrow(/config\.indicators\.macd\.fast: 必须小于 slow/);
+
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [
+      withIndicators({ rsi: { periods: [12, 12], colors: ['#ffffff', '#000000'] } }),
+    ])).toThrow(/config\.indicators\.rsi\.periods: 周期不可重复/);
+
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [
+      withIndicators({ rsi: { periods: [6, 12], colors: ['#ffffff'] } }),
+    ])).toThrow(/config\.indicators\.rsi\.colors: 颜色数量必须与周期数量一致/);
+
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [
+      withIndicators({ subPanes: ['macd', 'kdj', 'rsi'] }),
+    ])).toThrow(/config\.indicators\.subPanes: 最多允许 2 项/);
+
+    expect(() => validateArgs('config:set', SCHEMAS.configSet, [
+      withIndicators({ subPanes: ['macd', 'macd'] }),
+    ])).toThrow(/config\.indicators\.subPanes: 副图不可重复/);
   });
 
   it('position:get-records 拒绝负数 pageSize 并给缺省值', () => {

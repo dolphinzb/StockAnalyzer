@@ -6,7 +6,17 @@
  * 渲染进程传来的值必须在主进程入口处重新校验。
  */
 
-import type { IpcValidationErrorResult, MaConfig, MaLineConfig } from '../shared/types';
+import type {
+  BollConfig,
+  IndicatorsConfig,
+  IpcValidationErrorResult,
+  KdjConfig,
+  MacdConfig,
+  MaConfig,
+  MaLineConfig,
+  RsiConfig,
+  SubIndicatorType,
+} from '../shared/types';
 
 export interface IpcLogger {
   warn(message: string, meta?: Record<string, unknown>): void;
@@ -220,20 +230,23 @@ const TRADE_TYPES = ['BUY', 'SELL', 'DIVIDEND'] as const;
 const TRANSFER_TYPES = ['IN', 'OUT', 'DIVIDEND', 'DIVIDEND_TAX', 'STOCK_BUY', 'STOCK_SELL', 'INTEREST'] as const;
 const API_PROVIDERS = ['sina', 'eastmoney', 'tencent'] as const;
 
+const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+const SUB_INDICATOR_TYPES = ['macd', 'kdj', 'rsi'] as const;
+
 /** 单条 MA 线条：天数 2..250 的整数、6 位十六进制颜色、布尔可见性 */
-const maLineValidator = v.object('config.ma.lines[]', {
-  period: v.number('config.ma.lines[].period', { integer: true, min: 2, max: 250 }),
-  color: v.string('config.ma.lines[].color', { pattern: /^#[0-9a-fA-F]{6}$/ }),
-  visible: v.boolean('config.ma.lines[].visible'),
+const maLineValidator = v.object('config.indicators.ma.lines[]', {
+  period: v.number('config.indicators.ma.lines[].period', { integer: true, min: 2, max: 250 }),
+  color: v.string('config.indicators.ma.lines[].color', { pattern: HEX_COLOR_PATTERN }),
+  visible: v.boolean('config.indicators.ma.lines[].visible'),
 });
 
 /** MA 线条数组：结构/条数校验之外，额外保证天数不重复 */
 const validateMaConfig: Validator<MaLineConfig[]> = (value) => {
-  const lines = v.arrayOf('config.ma.lines', maLineValidator, { minLength: 1, maxLength: 8 })(value) as MaLineConfig[];
+  const lines = v.arrayOf('config.indicators.ma.lines', maLineValidator, { minLength: 1, maxLength: 8 })(value) as MaLineConfig[];
   const periods = new Set<number>();
   for (const line of lines) {
     if (periods.has(line.period)) {
-      fail('config.ma.lines', '天数不可重复');
+      fail('config.indicators.ma.lines', '天数不可重复');
     }
     periods.add(line.period);
   }
@@ -241,10 +254,132 @@ const validateMaConfig: Validator<MaLineConfig[]> = (value) => {
 };
 
 const maConfigValidator: Validator<MaConfig> = (value) => {
-  const parsed = v.object('config.ma', {
+  const parsed = v.object('config.indicators.ma', {
     lines: validateMaConfig,
   })(value);
   return { lines: parsed.lines as MaLineConfig[] };
+};
+
+const bollConfigValidator: Validator<BollConfig> = (value) => {
+  const parsed = v.object('config.indicators.boll', {
+    visible: v.boolean('config.indicators.boll.visible'),
+    period: v.number('config.indicators.boll.period', { integer: true, min: 2, max: 250 }),
+    multiplier: v.number('config.indicators.boll.multiplier', { min: 0.1, max: 5 }),
+    colors: v.object('config.indicators.boll.colors', {
+      mid: v.string('config.indicators.boll.colors.mid', { pattern: HEX_COLOR_PATTERN }),
+      band: v.string('config.indicators.boll.colors.band', { pattern: HEX_COLOR_PATTERN }),
+    }),
+  })(value);
+  return {
+    visible: parsed.visible as boolean,
+    period: parsed.period as number,
+    multiplier: parsed.multiplier as number,
+    colors: parsed.colors as BollConfig['colors'],
+  };
+};
+
+const macdConfigValidator: Validator<MacdConfig> = (value) => {
+  const parsed = v.object('config.indicators.macd', {
+    fast: v.number('config.indicators.macd.fast', { integer: true, min: 2, max: 200 }),
+    slow: v.number('config.indicators.macd.slow', { integer: true, min: 3, max: 300 }),
+    signal: v.number('config.indicators.macd.signal', { integer: true, min: 2, max: 100 }),
+    colors: v.object('config.indicators.macd.colors', {
+      dif: v.string('config.indicators.macd.colors.dif', { pattern: HEX_COLOR_PATTERN }),
+      dea: v.string('config.indicators.macd.colors.dea', { pattern: HEX_COLOR_PATTERN }),
+      histUp: v.string('config.indicators.macd.colors.histUp', { pattern: HEX_COLOR_PATTERN }),
+      histDown: v.string('config.indicators.macd.colors.histDown', { pattern: HEX_COLOR_PATTERN }),
+    }),
+  })(value);
+
+  const fast = parsed.fast as number;
+  const slow = parsed.slow as number;
+  if (fast >= slow) {
+    fail('config.indicators.macd.fast', '必须小于 slow');
+  }
+  return {
+    fast,
+    slow,
+    signal: parsed.signal as number,
+    colors: parsed.colors as MacdConfig['colors'],
+  };
+};
+
+const kdjConfigValidator: Validator<KdjConfig> = (value) => {
+  const parsed = v.object('config.indicators.kdj', {
+    period: v.number('config.indicators.kdj.period', { integer: true, min: 2, max: 200 }),
+    kPeriod: v.number('config.indicators.kdj.kPeriod', { integer: true, min: 2, max: 100 }),
+    dPeriod: v.number('config.indicators.kdj.dPeriod', { integer: true, min: 2, max: 100 }),
+    colors: v.object('config.indicators.kdj.colors', {
+      k: v.string('config.indicators.kdj.colors.k', { pattern: HEX_COLOR_PATTERN }),
+      d: v.string('config.indicators.kdj.colors.d', { pattern: HEX_COLOR_PATTERN }),
+      j: v.string('config.indicators.kdj.colors.j', { pattern: HEX_COLOR_PATTERN }),
+    }),
+  })(value);
+  return {
+    period: parsed.period as number,
+    kPeriod: parsed.kPeriod as number,
+    dPeriod: parsed.dPeriod as number,
+    colors: parsed.colors as KdjConfig['colors'],
+  };
+};
+
+const rsiConfigValidator: Validator<RsiConfig> = (value) => {
+  const parsed = v.object('config.indicators.rsi', {
+    periods: v.arrayOf(
+      'config.indicators.rsi.periods',
+      v.number('config.indicators.rsi.periods[]', { integer: true, min: 2, max: 250 }),
+      { minLength: 1, maxLength: 3 },
+    ),
+    colors: v.arrayOf(
+      'config.indicators.rsi.colors',
+      v.string('config.indicators.rsi.colors[]', { pattern: HEX_COLOR_PATTERN }),
+      { minLength: 1, maxLength: 3 },
+    ),
+  })(value);
+
+  const periods = parsed.periods as number[];
+  const colors = parsed.colors as string[];
+  if (new Set(periods).size !== periods.length) {
+    fail('config.indicators.rsi.periods', '周期不可重复');
+  }
+  if (colors.length !== periods.length) {
+    fail('config.indicators.rsi.colors', '颜色数量必须与周期数量一致');
+  }
+  return { periods, colors };
+};
+
+const subPanesValidator: Validator<SubIndicatorType[]> = (value) => {
+  const panes = v.arrayOf(
+    'config.indicators.subPanes',
+    v.enumOf('config.indicators.subPanes[]', SUB_INDICATOR_TYPES),
+    { maxLength: 2 },
+  )(value) as SubIndicatorType[];
+  if (new Set(panes).size !== panes.length) {
+    fail('config.indicators.subPanes', '副图不可重复');
+  }
+  return panes;
+};
+
+const indicatorsConfigValidator: Validator<IndicatorsConfig> = (value) => {
+  const parsed = v.object('config.indicators', {
+    ma: maConfigValidator,
+    boll: bollConfigValidator,
+    macd: macdConfigValidator,
+    kdj: kdjConfigValidator,
+    rsi: rsiConfigValidator,
+    subPanes: subPanesValidator,
+    version: v.number('config.indicators.version', { integer: true, min: 1, max: 1 }),
+  })(value);
+
+  return {
+    ma: parsed.ma as MaConfig,
+    boll: parsed.boll as BollConfig,
+    macd: parsed.macd as MacdConfig,
+    kdj: parsed.kdj as KdjConfig,
+    rsi: parsed.rsi as RsiConfig,
+    subPanes: parsed.subPanes as SubIndicatorType[],
+    version: 1,
+  };
 };
 
 const appConfigValidator = v.object('config', {
@@ -262,7 +397,7 @@ const appConfigValidator = v.object('config', {
     // 该值由主进程按 provider 派生、不参与落盘，故允许空串（仅结构兼容）
     url: v.string('config.api.url', { allowEmpty: true }),
   }),
-  ma: maConfigValidator,
+  indicators: indicatorsConfigValidator,
 });
 
 const tradeInputShape: Record<string, Validator> = {

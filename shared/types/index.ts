@@ -102,15 +102,17 @@ export interface MaSeries extends MaLineConfig {
 }
 
 /**
- * tooltip 中单条 MA 的展示值
+ * tooltip / 图例中单个指标数值的展示项
  */
-export interface MaTooltipValue {
-  /** 均线周期 */
-  period: number;
-  /** 线条颜色 */
+export interface IndicatorDisplayValue {
+  /** 展示名称，如 MA5 / BOLL·MID / DIF */
+  label: string;
+  /** 数值颜色 */
   color: string;
-  /** 该位置的均线值；预热期或断点处为 null */
+  /** 该位置的指标值；预热期或断点处为 null */
   value: number | null;
+  /** 精度口径：price 跟随证券价格精度，fixed2 固定两位小数 */
+  precision: 'price' | 'fixed2';
 }
 
 /**
@@ -125,6 +127,110 @@ export const DEFAULT_MA_CONFIG: MaConfig = {
   ],
 };
 
+/** 副图指标类型 */
+export type SubIndicatorType = 'macd' | 'kdj' | 'rsi';
+
+/** BOLL 配置（主图叠加） */
+export interface BollConfig {
+  /** 是否显示 */
+  visible: boolean;
+  /** 中轨周期 */
+  period: number;
+  /** 标准差倍数 */
+  multiplier: number;
+  colors: {
+    /** 中轨颜色 */
+    mid: string;
+    /** 上下轨与填充带颜色 */
+    band: string;
+  };
+}
+
+/** MACD 配置（副图） */
+export interface MacdConfig {
+  fast: number;
+  slow: number;
+  signal: number;
+  colors: {
+    dif: string;
+    dea: string;
+    /** 正柱颜色 */
+    histUp: string;
+    /** 负柱颜色 */
+    histDown: string;
+  };
+}
+
+/** KDJ 配置（副图） */
+export interface KdjConfig {
+  period: number;
+  kPeriod: number;
+  dPeriod: number;
+  colors: {
+    k: string;
+    d: string;
+    j: string;
+  };
+}
+
+/** RSI 配置（副图） */
+export interface RsiConfig {
+  /** 周期列表（1~3 个） */
+  periods: number[];
+  /** 与 periods 等长的颜色列表 */
+  colors: string[];
+}
+
+/**
+ * 指标配置集合
+ *
+ * 副图是否显示由 `subPanes` 唯一定义（顺序即窗格顺序），副图指标不单独维护 visible。
+ */
+export interface IndicatorsConfig {
+  /** 主图均线 */
+  ma: MaConfig;
+  /** 主图布林带 */
+  boll: BollConfig;
+  macd: MacdConfig;
+  kdj: KdjConfig;
+  rsi: RsiConfig;
+  /** 副图指标顺序，0~2 项 */
+  subPanes: SubIndicatorType[];
+  /** 配置结构版本，便于后续迁移 */
+  version: 1;
+}
+
+/** 默认指标配置：MA 5/10/20/60 可见，BOLL 隐藏，副图默认 MACD */
+export const DEFAULT_INDICATORS_CONFIG: IndicatorsConfig = {
+  ma: {
+    lines: DEFAULT_MA_CONFIG.lines.map((line) => ({ ...line })),
+  },
+  boll: {
+    visible: false,
+    period: 20,
+    multiplier: 2,
+    colors: { mid: '#f59e0b', band: '#60a5fa' },
+  },
+  macd: {
+    fast: 12,
+    slow: 26,
+    signal: 9,
+    colors: { dif: '#facc15', dea: '#38bdf8', histUp: '#e53935', histDown: '#43a047' },
+  },
+  kdj: {
+    period: 9,
+    kPeriod: 3,
+    dPeriod: 3,
+    colors: { k: '#facc15', d: '#38bdf8', j: '#f472b6' },
+  },
+  rsi: {
+    periods: [6, 12, 24],
+    colors: ['#facc15', '#38bdf8', '#f472b6'],
+  },
+  subPanes: ['macd'],
+  version: 1,
+};
+
 /**
  * 应用配置
  */
@@ -132,7 +238,7 @@ export interface AppConfig {
   trading: TradingConfig;
   polling: PollingConfig;
   api: ApiConfig;
-  ma: MaConfig;
+  indicators: IndicatorsConfig;
 }
 
 /**

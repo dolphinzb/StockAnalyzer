@@ -1,6 +1,6 @@
 import { readonly, ref } from 'vue';
 import type { AppConfig } from '../../shared/types';
-import { API_PROVIDERS, DEFAULT_MA_CONFIG, getQuoteEndpoint } from '../../shared/types';
+import { API_PROVIDERS, DEFAULT_INDICATORS_CONFIG, getQuoteEndpoint } from '../../shared/types';
 
 export const DEFAULT_CONFIG: AppConfig = {
   trading: {
@@ -17,7 +17,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     // 端点从只读元数据派生，不写字面量
     url: getQuoteEndpoint('sina'),
   },
-  ma: JSON.parse(JSON.stringify(DEFAULT_MA_CONFIG)) as AppConfig['ma'],
+  indicators: JSON.parse(JSON.stringify(DEFAULT_INDICATORS_CONFIG)) as AppConfig['indicators'],
 };
 
 /** 深拷贝默认配置，避免切换 provider 时改写共享的 DEFAULT_CONFIG.api 引用 */

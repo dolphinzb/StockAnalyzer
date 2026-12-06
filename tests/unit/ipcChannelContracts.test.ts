@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DEFAULT_MA_CONFIG } from '../../shared/types';
+import { DEFAULT_INDICATORS_CONFIG } from '../../shared/types';
 import {
   SCHEMAS,
   validatedHandle,
@@ -33,7 +33,7 @@ const cases: ChannelCase[] = [
       trading: { morningStart: '09:30', morningEnd: '11:30', afternoonStart: '13:00', afternoonEnd: '15:00' },
       polling: { interval: 1 },
       api: { provider: 'sina', url: 'https://hq.sinajs.cn/list=' },
-      ma: DEFAULT_MA_CONFIG,
+      indicators: DEFAULT_INDICATORS_CONFIG,
     }],
   },
   {

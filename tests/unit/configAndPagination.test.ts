@@ -1,7 +1,7 @@
 import { readFileSync } from 'fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteDatabase, type DatabaseLike as Database } from '../../electron/sqliteEngine';
-import { getQuoteEndpoint, type AppConfig } from '../../shared/types';
+import { DEFAULT_INDICATORS_CONFIG, getQuoteEndpoint, type AppConfig } from '../../shared/types';
 
 vi.mock('electron', () => ({
   app: { getPath: () => '', getAppPath: () => '' },
@@ -134,21 +134,48 @@ describe('配置加载与默认值合并', () => {
     expect(readStored().api).toEqual({ provider: 'tencent', url: getQuoteEndpoint('tencent') });
   });
 
-  it('MA 配置缺失与坏值回落到默认值', () => {
-    const merged = mergeWithDefaultConfig({
+  it('旧 MA 配置迁移到 indicators.ma，坏值回落到默认值', () => {
+    const migrated = mergeWithDefaultConfig({
       ma: { lines: [
         { period: 12, color: '#ffffff', visible: true },
         { period: 1, color: 'not-a-color', visible: 'yes' },
         { period: 12, color: '#000000', visible: false },
       ] },
     });
-    expect(merged.ma.lines).toEqual([{ period: 12, color: '#ffffff', visible: true }]);
-    expect(mergeWithDefaultConfig({}).ma.lines).toEqual([
+    expect(migrated.indicators.ma.lines).toEqual([{ period: 12, color: '#ffffff', visible: true }]);
+    expect(migrated.indicators.subPanes).toEqual(['macd']);
+    expect(mergeWithDefaultConfig({}).indicators.ma.lines).toEqual([
       { period: 5, color: '#facc15', visible: true },
       { period: 10, color: '#f472b6', visible: true },
       { period: 20, color: '#38bdf8', visible: true },
       { period: 60, color: '#a78bfa', visible: true },
     ]);
+  });
+
+  it('indicators 与旧 ma 并存时以 indicators 为准', () => {
+    const merged = mergeWithDefaultConfig({
+      ma: { lines: [{ period: 5, color: '#ffffff', visible: true }] },
+      indicators: {
+        ...DEFAULT_INDICATORS_CONFIG,
+        ma: { lines: [{ period: 30, color: '#123456', visible: false }] },
+      },
+    });
+    expect(merged.indicators.ma.lines).toEqual([{ period: 30, color: '#123456', visible: false }]);
+  });
+
+  it('非法指标参数回落到默认值，副图超限被裁剪', () => {
+    const merged = mergeWithDefaultConfig({
+      indicators: {
+        ...DEFAULT_INDICATORS_CONFIG,
+        macd: { ...DEFAULT_INDICATORS_CONFIG.macd, fast: 30, slow: 20 },
+        rsi: { periods: [12, 12, 0], colors: ['#facc15'] },
+        subPanes: ['macd', 'kdj', 'rsi'],
+      },
+    });
+    expect(merged.indicators.macd.fast).toBe(DEFAULT_INDICATORS_CONFIG.macd.fast);
+    expect(merged.indicators.macd.slow).toBe(DEFAULT_INDICATORS_CONFIG.macd.slow);
+    expect(merged.indicators.rsi.periods).toEqual([12]);
+    expect(merged.indicators.subPanes).toEqual(['macd', 'kdj']);
   });
 });
 

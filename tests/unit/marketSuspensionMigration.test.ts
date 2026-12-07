@@ -58,13 +58,17 @@ describe('停复牌事件迁移', () => {
       1
     );
     replaceTradingCalendar(first, ['2026-11-24'], 'test', 1);
-    // 模拟 v1 库：删除 v2 表并回退版本号
+    // 模拟 v1 库：回退 v2 的表与 v3 的列，并把版本号退回 1
     executeMarket('DROP TABLE suspension_events', [], first);
+    executeMarket('DROP TABLE security_industry_sync_state', [], first);
+    executeMarket('ALTER TABLE securities DROP COLUMN industry', [], first);
+    executeMarket('ALTER TABLE securities DROP COLUMN industry_source', [], first);
+    executeMarket('ALTER TABLE securities DROP COLUMN industry_synced_at', [], first);
     executeMarket('PRAGMA user_version = 1', [], first);
     first.close();
 
     const upgraded = openMarketDatabase(file, false);
-    expect(Number(queryMarketValue<number>('PRAGMA user_version', [], upgraded))).toBe(2);
+    expect(Number(queryMarketValue<number>('PRAGMA user_version', [], upgraded))).toBe(3);
     expect(
       queryMarketRows(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'suspension_events'",

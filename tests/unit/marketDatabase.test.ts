@@ -24,6 +24,7 @@ import {
   closeMarketDatabase,
   exportMarketSnapshot,
   getMarketDatabasePath,
+  getMarketDb,
   getMarketMeta,
   initMarketDatabase,
   openMarketDatabase,
@@ -48,7 +49,7 @@ afterEach(() => {
 });
 
 describe('行情库初始化', () => {
-  it('新库创建全部表，user_version = 2，且不生成迁移前整库备份', async () => {
+  it('新库创建全部表，user_version = 3，且不生成迁移前整库备份', async () => {
     await initMarketDatabase();
 
     const dbPath = getMarketDatabasePath();
@@ -70,13 +71,14 @@ describe('行情库初始化', () => {
       'kline_weekly_raw',
       'meta',
       'securities',
+      'security_industry_sync_state',
       'suspension_events',
       'sync_state',
       'trading_calendar',
     ]);
 
     const version = queryMarketValue<number>('PRAGMA user_version');
-    expect(Number(version)).toBe(2);
+    expect(Number(version)).toBe(3);
 
     // 行情库不做迁移前整库备份
     const backups = readdirSync(join(tempHome, '.stockanalyzer')).filter(name =>
@@ -100,7 +102,37 @@ describe('行情库初始化', () => {
     closeMarketDatabase();
     await initMarketDatabase();
 
-    expect(Number(queryMarketValue<number>('PRAGMA user_version'))).toBe(2);
+    expect(Number(queryMarketValue<number>('PRAGMA user_version'))).toBe(3);
+  });
+
+  it('新增行业列为空且不影响既有证券查询', async () => {
+    await initMarketDatabase();
+
+    saveSecurities(getMarketDb(), [
+      {
+        code: '600519',
+        exchange: 'SH',
+        name: '贵州茅台',
+        listDate: '2001-08-27',
+        delistDate: null,
+        isActive: true,
+        codeSource: 'sse_name',
+        fetchedAt: 1_700_000_000,
+      },
+    ]);
+
+    const row = queryMarketRows(
+      'SELECT industry, industry_source, industry_synced_at FROM securities WHERE code = ?',
+      ['600519']
+    )[0];
+    expect(row).toEqual([null, null, null]);
+
+    // 既有列读取不受新增列影响
+    const legacy = queryMarketRows(
+      'SELECT code, exchange, name, type, is_active FROM securities WHERE code = ?',
+      ['600519']
+    )[0];
+    expect(legacy).toEqual(['600519', 'SH', '贵州茅台', 'STOCK', 1]);
   });
 });
 

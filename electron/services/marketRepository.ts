@@ -78,6 +78,8 @@ export interface MarketSecurityRow {
   exchange: MarketExchange;
   name: string;
   type: MarketSecurityType;
+  /** 当前行业分类；未同步或确认无行业时为 null */
+  industry: string | null;
   listDate: string | null;
   delistDate: string | null;
   isActive: boolean;
@@ -186,6 +188,8 @@ export function mergeSecurityRecord(
       exchange: incoming.exchange,
       name: incoming.name.trim() !== '' ? incoming.name.trim() : incoming.code,
       type,
+      // 证券池同步不涉及行业，新记录从空行业开始，由行业同步补齐
+      industry: null,
       listDate: incoming.listDate,
       delistDate: incoming.delistDate,
       isActive: incoming.isActive,
@@ -209,6 +213,8 @@ export function mergeSecurityRecord(
           ? existing.name
           : incoming.code,
     type,
+    // 行业由独立同步维护，合并证券池时保留原值，不因来源覆盖而丢失
+    industry: existing.industry,
     // 低优先级来源只能补空字段，不能清空已有日期
     listDate: incoming.listDate ?? existing.listDate,
     delistDate: incoming.delistDate ?? existing.delistDate,
@@ -311,7 +317,7 @@ export function listSecurities(
 ): MarketSecurityRow[] {
   const where = options.activeOnly ? 'WHERE is_active = 1' : '';
   const rows = queryMarketRows(
-    `SELECT code, exchange, name, type, list_date, delist_date, is_active, code_source
+    `SELECT code, exchange, name, type, industry, list_date, delist_date, is_active, code_source
      FROM securities ${where} ORDER BY code`,
     [],
     db
@@ -322,7 +328,7 @@ export function listSecurities(
 /** 读取单只证券 */
 export function getSecurity(db: MarketDatabase, code: string): MarketSecurityRow | null {
   const rows = queryMarketRows(
-    `SELECT code, exchange, name, type, list_date, delist_date, is_active, code_source
+    `SELECT code, exchange, name, type, industry, list_date, delist_date, is_active, code_source
      FROM securities WHERE code = ?`,
     [code],
     db
@@ -379,7 +385,7 @@ export function searchSecurities(
   );
   const total = Number(totalValue ?? 0);
   const rows = queryMarketRows(
-    `SELECT code, exchange, name, type, list_date, delist_date, is_active, code_source
+    `SELECT code, exchange, name, type, industry, list_date, delist_date, is_active, code_source
      FROM securities ${whereSql}
      ORDER BY code ASC LIMIT ? OFFSET ?`,
     [...params, pageSize, (page - 1) * pageSize],
@@ -395,10 +401,11 @@ function toSecurityRow(row: SqlValue[]): MarketSecurityRow {
     exchange: String(row[1]) as MarketExchange,
     name: String(row[2]),
     type: (String(row[3]) === 'FUND' ? 'FUND' : 'STOCK') as MarketSecurityType,
-    listDate: row[4] === null ? null : String(row[4]),
-    delistDate: row[5] === null ? null : String(row[5]),
-    isActive: Number(row[6]) === 1,
-    codeSource: String(row[7]) as MarketCodeSource,
+    industry: row[4] === null || row[4] === undefined ? null : String(row[4]),
+    listDate: row[5] === null ? null : String(row[5]),
+    delistDate: row[6] === null ? null : String(row[6]),
+    isActive: Number(row[7]) === 1,
+    codeSource: String(row[8]) as MarketCodeSource,
   };
 }
 
@@ -1962,4 +1969,232 @@ function toNumber(value: SqlValue | undefined): number | null {
   }
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
+}
+
+/* ============================================================
+ * 证券行业（V3）：`securities.industry` + `security_industry_sync_state`
+ *
+ * 行业是「当前值」而非历史快照：写入即覆盖，不保留旧值。
+ * 状态与行情任务用的 `sync_state` 完全分离（后者 data_kind 是 CHECK 枚举）。
+ * ============================================================ */
+
+/** 行业同步状态 */
+export type IndustrySyncState = 'pending' | 'running' | 'success' | 'failed' | 'skipped';
+
+/** 行业同步模式：补齐缺失 / 全量重刷 */
+export type IndustrySyncMode = 'missing' | 'all';
+
+/** 待处理行业的证券 */
+export interface IndustryPendingCode {
+  code: string;
+  exchange: MarketExchange;
+  /** 已累计的重试次数（无状态记录时为 0） */
+  retryCount: number;
+}
+
+/** 单只证券的行业写入项 */
+export interface IndustryWriteItem {
+  code: string;
+  industry: string;
+  source: string;
+  syncedAt: number;
+}
+
+/** 行业覆盖率 */
+export interface IndustryCoverageRow {
+  total: number;
+  success: number;
+  failed: number;
+  skipped: number;
+  missing: number;
+  lastSyncedAt: number | null;
+  staleCount: number;
+}
+
+/**
+ * 列出待处理行业的证券
+ *
+ * 只取个股（`type = 'STOCK'`）：场内基金没有公司概况，F10 对它们不返回行业，
+ * 纳入只会浪费请求并叠加触发风控的概率。
+ * @param mode `missing` 只取行业为空且状态未成功的；`all` 取全部
+ * @param options.forceRetryFailed 是否把此前失败的标的重新纳入（默认不纳入，避免反复撞同一错误）
+ */
+export function listPendingIndustryCodes(
+  db: MarketDatabase,
+  mode: IndustrySyncMode = 'missing',
+  options: { forceRetryFailed?: boolean } = {}
+): IndustryPendingCode[] {
+  if (mode === 'all') {
+    const rows = queryMarketRows(
+      `SELECT s.code, s.exchange, COALESCE(st.retry_count, 0)
+       FROM securities s
+       LEFT JOIN security_industry_sync_state st ON st.code = s.code
+       WHERE s.type = 'STOCK'
+       ORDER BY s.code`,
+      [],
+      db
+    );
+    return rows.map(row => ({
+      code: String(row[0]),
+      exchange: String(row[1]) as MarketExchange,
+      retryCount: Number(row[2] ?? 0),
+    }));
+  }
+
+  // 行业已有值即视为已完成，不再重复请求；状态缺失（新标的）也要处理
+  const statusFilter = options.forceRetryFailed
+    ? "(st.status IS NULL OR st.status IN ('pending', 'running', 'failed'))"
+    : "(st.status IS NULL OR st.status IN ('pending', 'running'))";
+  const rows = queryMarketRows(
+    `SELECT s.code, s.exchange, COALESCE(st.retry_count, 0)
+     FROM securities s
+     LEFT JOIN security_industry_sync_state st ON st.code = s.code
+     WHERE s.type = 'STOCK' AND s.industry IS NULL AND ${statusFilter}
+     ORDER BY s.code`,
+    [],
+    db
+  );
+  return rows.map(row => ({
+    code: String(row[0]),
+    exchange: String(row[1]) as MarketExchange,
+    retryCount: Number(row[2] ?? 0),
+  }));
+}
+
+/**
+ * 批量写入行业并标记成功（单事务）
+ *
+ * 使用方应按固定批次（如每 50 只）调用，避免长事务与 WAL 膨胀。
+ * @returns 实际写入的条数
+ */
+export function saveIndustryBatch(
+  db: MarketDatabase,
+  items: readonly IndustryWriteItem[],
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  if (items.length === 0) {
+    return 0;
+  }
+  let written = 0;
+  transactionMarket(() => {
+    for (const item of items) {
+      executeMarket(
+        `UPDATE securities
+         SET industry = ?, industry_source = ?, industry_synced_at = ?, updated_at = ?
+         WHERE code = ?`,
+        [item.industry, item.source, item.syncedAt, now, item.code],
+        db
+      );
+      writeIndustryState(db, item.code, 'success', 0, null, now);
+      written += 1;
+    }
+  }, db);
+  return written;
+}
+
+/**
+ * 记录失败或跳过（单只，单事务）
+ * @param status `failed` 可重试；`skipped` 表示接口确认查不到，不再重试
+ */
+export function markIndustryState(
+  db: MarketDatabase,
+  code: string,
+  status: Exclude<IndustrySyncState, 'success'>,
+  options: { retryCount?: number; lastError?: string | null } = {},
+  now: number = Math.floor(Date.now() / 1000)
+): void {
+  transactionMarket(() => {
+    writeIndustryState(db, code, status, options.retryCount ?? 0, options.lastError ?? null, now);
+  }, db);
+}
+
+/** 把进程异常退出遗留的 running 状态重置为 pending（启动或同步开始前调用） */
+export function resetInterruptedIndustryStates(
+  db: MarketDatabase,
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  return executeMarket(
+    `UPDATE security_industry_sync_state SET status = 'pending', updated_at = ?
+     WHERE status = 'running'`,
+    [now],
+    db
+  );
+}
+
+/** 读取行业覆盖率与陈旧数量 */
+export function getIndustryCoverage(
+  db: MarketDatabase,
+  staleBefore: number
+): IndustryCoverageRow {
+  // 只统计个股：基金不参与行业同步，计入分母会让覆盖率永远达不到 100%
+  const row = queryMarketRows(
+    `SELECT
+       (SELECT COUNT(*) FROM securities WHERE type = 'STOCK') AS total,
+       (SELECT COUNT(*) FROM securities WHERE type = 'STOCK' AND industry IS NOT NULL) AS success,
+       (SELECT COUNT(*) FROM security_industry_sync_state st
+         JOIN securities s ON s.code = st.code
+         WHERE st.status = 'failed' AND s.type = 'STOCK') AS failed,
+       (SELECT COUNT(*) FROM security_industry_sync_state st
+         JOIN securities s ON s.code = st.code
+         WHERE st.status = 'skipped' AND s.type = 'STOCK') AS skipped,
+       (SELECT COUNT(*) FROM securities WHERE type = 'STOCK' AND industry IS NULL) AS missing,
+       (SELECT MAX(industry_synced_at) FROM securities WHERE type = 'STOCK') AS last_synced_at,
+       (SELECT COUNT(*) FROM securities
+         WHERE type = 'STOCK' AND industry_synced_at IS NOT NULL AND industry_synced_at < ?) AS stale`,
+    [staleBefore],
+    db
+  )[0];
+  return {
+    total: Number(row?.[0] ?? 0),
+    success: Number(row?.[1] ?? 0),
+    failed: Number(row?.[2] ?? 0),
+    skipped: Number(row?.[3] ?? 0),
+    missing: Number(row?.[4] ?? 0),
+    lastSyncedAt: toNumber(row?.[5]),
+    staleCount: Number(row?.[6] ?? 0),
+  };
+}
+
+/** 读取单只证券的行业与同步状态（供分析侧读取） */
+export function getSecurityIndustry(
+  db: MarketDatabase,
+  code: string
+): { industry: string | null; source: string | null; syncedAt: number | null } | null {
+  const row = queryMarketRows(
+    `SELECT industry, industry_source, industry_synced_at FROM securities WHERE code = ?`,
+    [code],
+    db
+  )[0];
+  if (!row) {
+    return null;
+  }
+  return {
+    industry: row[0] === null || row[0] === undefined ? null : String(row[0]),
+    source: row[1] === null || row[1] === undefined ? null : String(row[1]),
+    syncedAt: toNumber(row[2]),
+  };
+}
+
+/** 写状态行（不开事务，由调用方保证事务边界） */
+function writeIndustryState(
+  db: MarketDatabase,
+  code: string,
+  status: IndustrySyncState,
+  retryCount: number,
+  lastError: string | null,
+  now: number
+): void {
+  executeMarket(
+    `INSERT INTO security_industry_sync_state
+       (code, status, retry_count, last_attempt_at, last_error, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(code) DO UPDATE SET
+       status = excluded.status,
+       retry_count = excluded.retry_count,
+       last_attempt_at = excluded.last_attempt_at,
+       last_error = excluded.last_error,
+       updated_at = excluded.updated_at`,
+    [code, status, retryCount, now, lastError, now],
+    db
+  );
 }

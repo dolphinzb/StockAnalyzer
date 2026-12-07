@@ -185,6 +185,75 @@ export function createPacedRateLimiter(options: {
   };
 }
 
+/** 行业等低频接口的默认随机间隔下限（毫秒） */
+export const DEFAULT_JITTER_MIN_MS = 1000;
+/** 行业等低频接口的默认随机间隔上限（毫秒） */
+export const DEFAULT_JITTER_MAX_MS = 2000;
+
+/**
+ * 创建随机间隔限流器：相邻请求至少间隔 [min, max] 内的一个随机值。
+ *
+ * 与匀速限流器的区别：固定间隔本身就是明显的机器特征，随机化后更接近真人逐页浏览。
+ * 用于东财 F10 这类「按页浏览」的接口，并发固定为 1 时等效于随机化串行。
+ */
+export function createJitteredRateLimiter(options: {
+  minIntervalMs?: number | null;
+  maxIntervalMs?: number | null;
+  random?: () => number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+} = {}): RateLimiter {
+  const minIntervalMs =
+    typeof options.minIntervalMs === 'number' && Number.isFinite(options.minIntervalMs) && options.minIntervalMs > 0
+      ? Math.floor(options.minIntervalMs)
+      : DEFAULT_JITTER_MIN_MS;
+  const maxIntervalMs =
+    typeof options.maxIntervalMs === 'number' && Number.isFinite(options.maxIntervalMs)
+      ? Math.max(minIntervalMs, Math.floor(options.maxIntervalMs))
+      : DEFAULT_JITTER_MAX_MS;
+  const random = options.random ?? Math.random;
+  const now = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const nextInterval = (): number =>
+    minIntervalMs + Math.floor(random() * (maxIntervalMs - minIntervalMs + 1));
+
+  const timestamps: number[] = [];
+  let nextAt = 0;
+  let tail: Promise<void> = Promise.resolve();
+
+  const prune = (current: number): void => {
+    while (timestamps.length > 0 && timestamps[0] <= current - RATE_WINDOW_MS) {
+      timestamps.shift();
+    }
+  };
+
+  return {
+    acquire(): Promise<void> {
+      const task = tail.then(async () => {
+        const current = now();
+        if (current < nextAt) {
+          await sleep(nextAt - current);
+        }
+        const issuedAt = now();
+        // 每次重新抽取，避免固定节奏
+        nextAt = issuedAt + nextInterval();
+        prune(issuedAt);
+        timestamps.push(issuedAt);
+      });
+      tail = task.then(
+        () => undefined,
+        () => undefined
+      );
+      return task;
+    },
+    countInWindow(): number {
+      const current = now();
+      prune(current);
+      return timestamps.length;
+    },
+  };
+}
+
 /**
  * 计算第 n 次自动重试前的退避延迟
  * @param retryCount 已完成的自动重试次数（从 1 开始）

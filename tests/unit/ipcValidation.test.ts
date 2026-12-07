@@ -304,6 +304,37 @@ describe('全市场 K 线查询入参校验', () => {
   });
 });
 
+describe('行业同步入参校验', () => {
+  it('缺省字段回落到默认值', () => {
+    const [checked] = validateArgs('market:industry:sync', SCHEMAS.marketIndustrySync, [
+      {},
+    ]) as [Record<string, unknown>];
+    expect(checked.mode).toBe('missing');
+    expect(checked.forceRetryFailed).toBe(false);
+    expect(checked.rps).toBeUndefined();
+  });
+
+  it('拒绝未知同步模式', () => {
+    expect(() =>
+      validateArgs('market:industry:sync', SCHEMAS.marketIndustrySync, [{ mode: 'fast' }])
+    ).toThrow(/request.mode/);
+  });
+
+  it('拒绝超出上限的请求速率', () => {
+    expect(() =>
+      validateArgs('market:industry:sync', SCHEMAS.marketIndustrySync, [{ rps: 100 }])
+    ).toThrow(/request.rps/);
+  });
+
+  it('拒绝非布尔的失败重试开关', () => {
+    expect(() =>
+      validateArgs('market:industry:sync', SCHEMAS.marketIndustrySync, [
+        { forceRetryFailed: 'yes' },
+      ])
+    ).toThrow(/request.forceRetryFailed/);
+  });
+});
+
 describe('校验器职责边界', () => {
   it('不引入任何数据源端点常量或端点查询函数', () => {
     const source = readFileSync(new URL('../../electron/ipcValidation.ts', import.meta.url), 'utf8');

@@ -1188,6 +1188,8 @@ export interface SecuritiesDirectoryItem {
   name: string;
   exchange: 'SH' | 'SZ' | 'BJ';
   type: SecuritiesDirectoryType;
+  /** 当前行业分类；未同步或确认无行业时为 null */
+  industry: string | null;
   listDate: string | null;
   delistDate: string | null;
   isActive: boolean;
@@ -1241,6 +1243,58 @@ export interface MarketDataAPI {
   refreshSuspensions(): Promise<MarketSyncControlResult>;
   listSecurities(query?: SecuritiesDirectoryQuery): Promise<SecuritiesDirectoryPage>;
   queryKline(query: MarketKlineQuery): Promise<MarketKlineBar[]>;
+}
+
+/** 行业同步模式：补齐缺失 / 全量重刷 */
+export type IndustrySyncMode = 'missing' | 'all';
+
+/** 行业同步请求 */
+export interface IndustrySyncRequest {
+  /** 同步模式，默认 missing */
+  mode?: IndustrySyncMode;
+  /** 固定请求速率（req/s）；缺省走「单并发 + 1~2 秒随机间隔」，仅调试/测试使用 */
+  rps?: number;
+  /** 并发在途请求数，缺省 1；行业接口按页浏览，加大并发只会提高被风控的概率 */
+  concurrency?: number;
+  /** 是否把此前失败的标的重新纳入，默认 false */
+  forceRetryFailed?: boolean;
+}
+
+/** 行业覆盖率（只统计个股，场内基金不参与行业同步） */
+export interface IndustryCoverage {
+  /** 个股总数 */
+  total: number;
+  /** 已写入行业数 */
+  success: number;
+  /** 最近一次失败数 */
+  failed: number;
+  /** 接口确认查不到行业（多为退市股）数量 */
+  skipped: number;
+  /** 行业仍为空的标的数 */
+  missing: number;
+  /** 最近一次成功同步时间（epoch 秒） */
+  lastSyncedAt: number | null;
+  /** 超过陈旧阈值仍需刷新的标的数 */
+  staleCount: number;
+}
+
+/** 行业同步运行态与覆盖率 */
+export interface IndustrySyncStatus {
+  running: boolean;
+  mode: IndustrySyncMode | null;
+  processed: number;
+  total: number;
+  startedAt: number | null;
+  /** 上次同步被熔断的原因；未被熔断时为 null */
+  abortedReason: string | null;
+  coverage: IndustryCoverage;
+}
+
+/** 行业数据 API（preload 暴露） */
+export interface IndustryAPI {
+  sync(request?: IndustrySyncRequest): Promise<MarketSyncControlResult>;
+  getStatus(): Promise<IndustrySyncStatus>;
+  cancel(): Promise<void>;
 }
 
 /**

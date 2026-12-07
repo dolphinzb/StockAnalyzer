@@ -485,4 +485,15 @@ export const SCHEMAS = {
       adjust: v.enumOf('query.adjust', ['none', 'qfq', 'hfq']),
     }),
   ],
+  // 行业同步：字段全部可选，缺省值由主进程决定；rps 上限与行情同步的 MAX_RPS 对齐
+  marketIndustrySync: [
+    v.object('request', {
+      mode: v.optional(v.enumOf('request.mode', ['missing', 'all']), 'missing'),
+      rps: v.optional(v.number('request.rps', { positive: true, max: 20 }), undefined),
+      concurrency: v.optional(v.number('request.concurrency', { integer: true, min: 1, max: 10 }), undefined),
+      forceRetryFailed: v.optional(v.boolean('request.forceRetryFailed'), false),
+    }),
+  ],
+  marketIndustryStatus: [],
+  marketIndustryCancel: [],
 } satisfies Record<string, readonly Validator[]>;

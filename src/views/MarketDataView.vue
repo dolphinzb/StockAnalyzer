@@ -21,10 +21,11 @@
  * - 全量回填与增量更新互斥，按钮按状态禁用
  */
 
-import { computed, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import type { MarketDataKind, MarketSyncState, SuspensionDataState } from '../../shared/types';
 import Modal from '../components/Modal.vue';
 import { useMarketDataSync } from '../composables/useMarketDataSync';
+import { useMarketIndustrySync } from '../composables/useMarketIndustrySync';
 import { resolveMarketSyncActions } from '../utils/marketSyncActions';
 
 defineOptions({
@@ -45,6 +46,49 @@ const {
   retryFailed,
   refreshSuspensions,
 } = useMarketDataSync();
+
+const {
+  status: industryStatus,
+  error: industryError,
+  busy: industryBusy,
+  sync: syncIndustry,
+  cancel: cancelIndustry,
+  startPolling: startIndustryPolling,
+  stopPolling: stopIndustryPolling,
+} = useMarketIndustrySync();
+
+const industryRunning = computed(() => industryStatus.value?.running === true);
+const industryCoverage = computed(() => industryStatus.value?.coverage ?? null);
+const industryFailedCount = computed(() => industryCoverage.value?.failed ?? 0);
+const industryAbortedReason = computed(() => industryStatus.value?.abortedReason ?? null);
+const industryProgress = computed(() => {
+  const current = industryStatus.value;
+  if (!current || current.total <= 0) {
+    return 0;
+  }
+  return Math.min(100, Math.round((current.processed / current.total) * 100));
+});
+
+/** 只重试临时失败的标的：skipped 与 success 都不会被重新请求 */
+function retryFailedIndustry(): void {
+  void syncIndustry('missing', true);
+}
+
+/** epoch 秒 → 本地可读时间 */
+function formatEpoch(value: number | null): string {
+  if (!value) {
+    return '—';
+  }
+  return formatDateTime(new Date(value * 1000).toISOString());
+}
+
+onMounted(() => {
+  startIndustryPolling();
+});
+
+onUnmounted(() => {
+  stopIndustryPolling();
+});
 
 const showIncrementalConfirm = ref(false);
 const showSuspensionModal = ref(false);
@@ -322,6 +366,58 @@ const hasSuspensionCovered = computed(
           停牌覆盖任务不计入真实缺口；停牌股复牌后会重新纳入待补。
         </p>
       </div>
+    </section>
+
+    <section class="panel industry-panel">
+      <div class="panel-header">
+        <h2>行业数据</h2>
+        <span class="muted">用于「同行业标的优先」等分析场景；只保存当前行业分类，不含历史归属</span>
+      </div>
+
+      <p v-if="industryError" class="alert alert-danger">{{ industryError }}</p>
+      <p v-if="industryAbortedReason" class="alert alert-warning">
+        {{ industryAbortedReason }}；已被限流时请稍后再试，频繁重试会延长限制时间。
+      </p>
+
+      <div class="industry-actions">
+        <button
+          v-if="industryFailedCount > 0"
+          class="btn btn-secondary"
+          :disabled="industryBusy || busy"
+          @click="retryFailedIndustry"
+        >
+          重试失败（{{ industryFailedCount }}）
+        </button>
+        <button v-if="industryRunning" class="btn btn-secondary" @click="cancelIndustry">取消</button>
+      </div>
+
+      <p v-if="industryRunning" class="hint">行业同步进行中，可关闭页面，断点会保留。</p>
+      <p v-else class="hint">
+        缺失的行业会在每次「刷新证券池」后自动补齐，无需单独操作。
+      </p>
+
+      <div v-if="industryRunning" class="industry-progress">
+        <div class="industry-progress-track">
+          <div class="industry-progress-bar" :style="{ width: `${industryProgress}%` }"></div>
+        </div>
+        <span class="industry-progress-text">
+          已处理 {{ industryStatus?.processed ?? 0 }} / {{ industryStatus?.total ?? 0 }}（{{ industryProgress }}%）
+        </span>
+      </div>
+
+      <dl class="incremental-info">
+        <div><dt>个股总数</dt><dd>{{ industryCoverage?.total ?? 0 }}</dd></div>
+        <div><dt>已同步</dt><dd>{{ industryCoverage?.success ?? 0 }}</dd></div>
+        <div><dt>失败</dt><dd>{{ industryCoverage?.failed ?? 0 }}</dd></div>
+        <div><dt>跳过</dt><dd>{{ industryCoverage?.skipped ?? 0 }}</dd></div>
+        <div><dt>缺失</dt><dd>{{ industryCoverage?.missing ?? 0 }}</dd></div>
+        <div><dt>上次同步</dt><dd>{{ formatEpoch(industryCoverage?.lastSyncedAt ?? null) }}</dd></div>
+      </dl>
+
+      <p v-if="(industryCoverage?.staleCount ?? 0) > 0" class="hint">
+        有 {{ industryCoverage?.staleCount }} 只标的的行业超过 180 天未更新，建议执行「补齐缺失」。
+      </p>
+      <p class="hint">场内基金不参与行业同步；跳过的个股多为退市股，接口未提供行业分类，属预期结果。</p>
     </section>
 
     <section class="panel">
@@ -823,6 +919,63 @@ const hasSuspensionCovered = computed(
   .stat-grid,
   .suspension-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.industry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.mode-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+
+  select {
+    padding: var(--space-1) var(--space-2);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: var(--font-size-sm);
+  }
+}
+
+.industry-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-bottom: var(--space-3);
+}
+
+.industry-progress-track {
+  height: 6px;
+  border-radius: var(--radius-sm);
+  background: var(--border-color-light);
+  overflow: hidden;
+}
+
+.industry-progress-bar {
+  height: 100%;
+  background: var(--color-primary);
+  transition: width 0.3s ease;
+}
+
+.industry-progress-text {
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+@media (max-width: 720px) {
+  .industry-actions {
+    flex-direction: column;
+    align-items: stretch;
   }
 }
 </style>

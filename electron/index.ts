@@ -4,6 +4,8 @@ import fs from 'fs';
 import { join } from 'path';
 import type {
   AppConfig,
+  IndustrySyncRequest,
+  IndustrySyncStatus,
   KlinePeriod,
   MarketKlineBar,
   MarketKlineQuery,
@@ -37,10 +39,18 @@ import {
 } from './database';
 import { closeMarketDatabase, getMarketDb, initMarketDatabase } from './marketDatabase';
 import {
+  createDefaultFetchText,
   getMarketSyncService,
   recoverInterruptedMarketSync,
   stopMarketDataSync
 } from './services/marketDataSyncService';
+import {
+  cancelIndustrySync,
+  getIndustrySyncSnapshot,
+  isIndustrySyncRunning,
+  syncIndustries,
+} from './services/industryService';
+import type { MarketHttpFetch } from './services/marketUniverseService';
 import { readMarketKline, searchSecurities } from './services/marketRepository';
 import { readWatchlistKline } from './services/watchlistKline';
 import {
@@ -1056,7 +1066,12 @@ handleValidated('market:sync:start', SCHEMAS.marketSyncStart, async () => {
 handleValidated('market:sync:refresh-universe', SCHEMAS.marketSyncRefreshUniverse, async () => {
   log.info('IPC: market:sync:refresh-universe');
   try {
-    return await getMarketSyncService().refreshUniverse();
+    const result = await getMarketSyncService().refreshUniverse();
+    // 刷新成功后自动补齐新增标的的行业，用户无需再点行业相关按钮
+    if (result.success) {
+      void syncIndustryAfterUniverseRefresh();
+    }
+    return result;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.error('IPC market:sync:refresh-universe error:', message);
@@ -1136,6 +1151,106 @@ handleValidated(
     }
   }
 );
+
+/** 行业同步复用的默认 HTTP 实现（首次使用时创建，避免进程启动即建立连接池） */
+let industryFetchText: MarketHttpFetch | null = null;
+function getIndustryFetchText(): MarketHttpFetch {
+  if (!industryFetchText) {
+    industryFetchText = createDefaultFetchText();
+  }
+  return industryFetchText;
+}
+
+/**
+ * 证券池刷新完成后补齐行业
+ *
+ * 证券池刷新是异步调度的，刷新接口返回时名录可能尚未写完，
+ * 因此先等待调度器空闲，再以 `missing` 模式补齐新增标的，避免读到旧名录。
+ */
+async function syncIndustryAfterUniverseRefresh(): Promise<void> {
+  const deadline = Date.now() + 30 * 60 * 1000;
+  while (getMarketSyncService().isRunning() && Date.now() < deadline) {
+    await new Promise<void>(resolve => setTimeout(resolve, 2000));
+  }
+  if (isIndustrySyncRunning()) {
+    log.info('证券池刷新后跳过行业补齐：已有行业任务在执行');
+    return;
+  }
+  try {
+    await syncIndustries(getMarketDb(), { fetchText: getIndustryFetchText() }, { mode: 'missing' });
+  } catch (error) {
+    log.error(
+      '证券池刷新后补齐行业失败:',
+      error instanceof Error ? error.message : String(error)
+    );
+  }
+}
+
+/** 空覆盖率状态：行情库未初始化或查询失败时返回，避免界面崩溃 */
+function emptyIndustryStatus(error?: string): IndustrySyncStatus {
+  if (error) {
+    log.warn('IPC market:industry:status fallback:', error);
+  }
+  return {
+    running: false,
+    mode: null,
+    processed: 0,
+    total: 0,
+    startedAt: null,
+    abortedReason: null,
+    coverage: {
+      total: 0,
+      success: 0,
+      failed: 0,
+      skipped: 0,
+      missing: 0,
+      lastSyncedAt: null,
+      staleCount: 0,
+    },
+  };
+}
+
+/**
+ * 启动行业同步（后台执行，立即返回）
+ *
+ * 全量同步约需数十分钟，不能阻塞 IPC 调用；进度由 `market:industry:status` 轮询获取。
+ */
+handleValidated(
+  'market:industry:sync',
+  SCHEMAS.marketIndustrySync,
+  (_event, request: IndustrySyncRequest) => {
+    log.info('IPC: market:industry:sync', request?.mode ?? 'missing');
+    if (isIndustrySyncRunning()) {
+      return { success: false, error: '行业同步已在进行中' };
+    }
+    try {
+      void syncIndustries(getMarketDb(), { fetchText: getIndustryFetchText() }, request ?? {}).catch(
+        error => {
+          log.error('行业同步失败:', error instanceof Error ? error.message : String(error));
+        }
+      );
+      return { success: true };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.error('IPC market:industry:sync error:', message);
+      return { success: false, error: message };
+    }
+  }
+);
+
+handleValidated('market:industry:status', SCHEMAS.marketIndustryStatus, () => {
+  log.debug('IPC: market:industry:status');
+  try {
+    return getIndustrySyncSnapshot(getMarketDb());
+  } catch (error) {
+    return emptyIndustryStatus(error instanceof Error ? error.message : String(error));
+  }
+});
+
+handleValidated('market:industry:cancel', SCHEMAS.marketIndustryCancel, () => {
+  log.info('IPC: market:industry:cancel');
+  cancelIndustrySync();
+});
 
 /**
  * 获取K线图展示数据（支持周期与前复权/不复权）

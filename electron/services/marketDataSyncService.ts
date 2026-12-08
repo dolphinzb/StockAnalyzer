@@ -16,6 +16,7 @@ import { getMarketDb, exportMarketSnapshot, getMarketMeta, setMarketMeta, type M
 import type {
   MarketDataKind,
   MarketFailedTask,
+  MarketPendingTaskItem,
   MarketSuspensionStatus,
   MarketSyncControlResult,
   MarketSyncMode,
@@ -221,6 +222,8 @@ export interface MarketSyncDeps {
 /** 行情库同步服务对外接口 */
 export interface MarketSyncService {
   getStatus(): MarketSyncStatus;
+  /** 真实待补任务明细（与 incrementalTaskCount 同口径） */
+  getPendingTasks(): MarketPendingTaskItem[];
   /** 全量回填：首次先完成证券池/日历，再幂等生成日线任务；已有任务时恢复调度 */
   start(): Promise<MarketSyncControlResult>;
   /** 手动增量补跑：从各任务 last_success_date 的下一交易日补到最新交易日 */
@@ -2000,6 +2003,51 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         updatedAt: new Date(now()).toISOString(),
         failedTasks,
       };
+    },
+
+    getPendingTasks(): MarketPendingTaskItem[] {
+      const latest = getLatestTradeDate();
+      if (!latest) {
+        return [];
+      }
+      const summary = getIncrementalSummary(latest);
+      if (summary.realGapTaskKeys.length === 0) {
+        return [];
+      }
+
+      // 一次性读取在市证券，避免对每只证券单独执行点查询
+      const securityByCode = new Map(
+        listSecurities(db, { activeOnly: true }).map(item => [item.code, item])
+      );
+      const items: MarketPendingTaskItem[] = summary.realGapTaskKeys.map(taskKey => {
+        const stockCode = taskKey.split(':')[0] ?? '';
+        const security = securityByCode.get(stockCode);
+        return {
+          taskKey,
+          stockCode,
+          stockName: security?.name ?? null,
+          securityType: security?.type ?? null,
+          lastSuccessDate: summary.anchorByTaskKey[taskKey] ?? null,
+          firstMissingDate: summary.gapStartByTaskKey[taskKey] ?? null,
+        };
+      });
+
+      // 股票在前、基金在后；组内断点最旧的优先，同日期按代码
+      const typeRank = (item: MarketPendingTaskItem): number =>
+        item.securityType === 'FUND' ? 1 : 0;
+      items.sort((left, right) => {
+        const typeOrder = typeRank(left) - typeRank(right);
+        if (typeOrder !== 0) {
+          return typeOrder;
+        }
+        const leftAnchor = left.lastSuccessDate ?? '';
+        const rightAnchor = right.lastSuccessDate ?? '';
+        if (leftAnchor !== rightAnchor) {
+          return leftAnchor < rightAnchor ? -1 : 1;
+        }
+        return left.stockCode.localeCompare(right.stockCode);
+      });
+      return items;
     },
 
     async start(): Promise<MarketSyncControlResult> {

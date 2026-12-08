@@ -1064,6 +1064,17 @@ handleValidated('market:sync:status', SCHEMAS.marketSyncStatus, () => {
   }
 });
 
+handleValidated('market:sync:pending-tasks', SCHEMAS.marketSyncPendingTasks, () => {
+  log.debug('IPC: market:sync:pending-tasks');
+  try {
+    return getMarketSyncService().getPendingTasks();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log.error('IPC market:sync:pending-tasks error:', message);
+    return [];
+  }
+});
+
 handleValidated('market:sync:start', SCHEMAS.marketSyncStart, async () => {
   log.info('IPC: market:sync:start');
   try {

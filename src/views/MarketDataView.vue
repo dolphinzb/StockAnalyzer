@@ -22,7 +22,12 @@
  */
 
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import type { MarketDataKind, MarketSyncState, SuspensionDataState } from '../../shared/types';
+import type {
+  MarketDataKind,
+  MarketPendingTaskItem,
+  MarketSyncState,
+  SuspensionDataState,
+} from '../../shared/types';
 import Modal from '../components/Modal.vue';
 import { useMarketDataSync } from '../composables/useMarketDataSync';
 import { useMarketIndustrySync } from '../composables/useMarketIndustrySync';
@@ -39,6 +44,10 @@ const {
   actionPending,
   loadError,
   suspensionError,
+  pendingTasks,
+  pendingTasksLoading,
+  pendingTasksError,
+  loadPendingTasks,
   manualRefresh,
   startFullBackfill,
   refreshUniverse,
@@ -111,6 +120,40 @@ async function reloadSuspensions(): Promise<void> {
   } finally {
     suspensionRefreshing.value = false;
   }
+}
+
+const showPendingTasksModal = ref(false);
+const pendingPage = ref(1);
+const PENDING_PAGE_SIZE = 100;
+
+const pendingTotalPages = computed(() =>
+  Math.max(1, Math.ceil(pendingTasks.value.length / PENDING_PAGE_SIZE))
+);
+const pagedPendingTasks = computed(() => {
+  const start = (pendingPage.value - 1) * PENDING_PAGE_SIZE;
+  return pendingTasks.value.slice(start, start + PENDING_PAGE_SIZE);
+});
+
+/** 明细顺序由主进程确定，页面只按返回顺序渲染 */
+function securityTypeLabel(value: MarketPendingTaskItem['securityType']): string {
+  if (value === 'FUND') {
+    return '基金';
+  }
+  if (value === 'STOCK') {
+    return '股票';
+  }
+  return '—';
+}
+
+async function openPendingTasksModal(): Promise<void> {
+  showPendingTasksModal.value = true;
+  pendingPage.value = 1;
+  await loadPendingTasks();
+}
+
+async function refreshPendingTasks(): Promise<void> {
+  pendingPage.value = 1;
+  await loadPendingTasks();
 }
 
 /** 确认已刷新证券池后执行增量更新 */
@@ -335,7 +378,18 @@ const hasSuspensionCovered = computed(
           </div>
           <div>
             <dt>真实待补任务数</dt>
-            <dd>{{ status?.incrementalTaskCount ?? 0 }}</dd>
+            <dd>
+              <button
+                v-if="(status?.incrementalTaskCount ?? 0) > 0"
+                type="button"
+                class="task-count-link"
+                title="查看真实待补任务明细"
+                @click="openPendingTasksModal"
+              >
+                {{ status?.incrementalTaskCount }}
+              </button>
+              <span v-else>0</span>
+            </dd>
           </div>
           <div>
             <dt>停牌覆盖任务数</dt>
@@ -565,6 +619,77 @@ const hasSuspensionCovered = computed(
         </button>
       </template>
     </Modal>
+
+    <Modal
+      v-model="showPendingTasksModal"
+      title="真实待补任务明细"
+      width="90%"
+      max-width="920px"
+      :close-on-overlay-click="true"
+    >
+      <div class="pending-tasks-modal">
+        <div class="suspension-meta">
+          <span>待补任务：{{ pendingTasks.length }}</span>
+          <span>最新交易日：{{ status?.latestTradeDate ?? '—' }}</span>
+          <span>最早缺失日期：{{ status?.earliestMissingDate ?? '—' }}</span>
+        </div>
+
+        <p v-if="pendingTasksError" class="alert alert-danger">
+          明细查询失败：{{ pendingTasksError }}
+        </p>
+        <p v-if="pendingTasksLoading" class="empty">正在加载待补任务…</p>
+        <template v-else-if="pendingTasks.length > 0">
+          <div class="table-scroll pending-tasks-scroll">
+            <table class="failed-table">
+              <thead>
+                <tr>
+                  <th>代码</th>
+                  <th>名称</th>
+                  <th>类型</th>
+                  <th>最后一次成功日期</th>
+                  <th>缺失起始日</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="task in pagedPendingTasks" :key="task.taskKey">
+                  <td>{{ task.stockCode }}</td>
+                  <td>{{ task.stockName ?? '—' }}</td>
+                  <td>{{ securityTypeLabel(task.securityType) }}</td>
+                  <td>{{ task.lastSuccessDate ?? '—' }}</td>
+                  <td>{{ task.firstMissingDate ?? '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-if="pendingTotalPages > 1" class="task-pager">
+            <button
+              class="btn btn-secondary btn-sm"
+              :disabled="pendingPage <= 1"
+              @click="pendingPage -= 1"
+            >
+              上一页
+            </button>
+            <span class="page-indicator">
+              第 {{ pendingPage }} / {{ pendingTotalPages }} 页（每页 100 条）
+            </span>
+            <button
+              class="btn btn-secondary btn-sm"
+              :disabled="pendingPage >= pendingTotalPages"
+              @click="pendingPage += 1"
+            >
+              下一页
+            </button>
+          </div>
+        </template>
+        <p v-else-if="!pendingTasksError" class="empty">当前没有真实待补任务</p>
+      </div>
+      <template #footer>
+        <button class="btn btn-secondary" @click="showPendingTasksModal = false">关闭</button>
+        <button class="btn btn-primary" :disabled="pendingTasksLoading" @click="refreshPendingTasks">
+          {{ pendingTasksLoading ? '刷新中…' : '刷新列表' }}
+        </button>
+      </template>
+    </Modal>
   </div>
 </template>
 
@@ -784,6 +909,27 @@ const hasSuspensionCovered = computed(
   }
 }
 
+.task-count-link {
+  padding: 0;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-primary);
+  background: none;
+  border: none;
+  cursor: pointer;
+  text-decoration: underline dotted;
+
+  &:hover {
+    text-decoration: underline;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+    border-radius: var(--radius-sm);
+  }
+}
+
 .action-desc {
   margin: 0;
   font-size: var(--font-size-xs);
@@ -899,6 +1045,28 @@ const hasSuspensionCovered = computed(
   position: sticky;
   top: 0;
   z-index: 1;
+}
+
+.pending-tasks-modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.pending-tasks-scroll {
+  max-height: 60vh;
+}
+
+.task-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.page-indicator {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
 }
 
 @media (max-width: 1100px) {

@@ -43,6 +43,7 @@ describe('行情库状态轮询', () => {
     getStatus = vi.fn(async () => statusOf(currentState));
     const api: MarketDataAPI = {
       getStatus,
+      getPendingTasks: async () => [],
       startFullBackfill: async () => ({ success: true }),
       refreshUniverse: async () => ({ success: true }),
       runIncremental: async () => ({ success: true }),

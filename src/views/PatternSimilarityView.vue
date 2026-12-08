@@ -549,6 +549,61 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <!-- 统计表（放在分布图上方：先看关键数字，再看形状） -->
+    <section v-if="store.result" class="panel table-panel">
+      <div class="section-header">
+        <h2 class="section-title">周期统计</h2>
+        <span class="section-subtitle">
+          命中样本 {{ store.hitCount }} 条
+          <template v-if="baselineAvailable"> · 基线样本 {{ store.result.baseline.sampleSize }}</template>
+        </span>
+      </div>
+      <table class="result-table">
+        <thead>
+          <tr>
+            <th>周期</th>
+            <th>样本数</th>
+            <th>命中胜率</th>
+            <th v-if="baselineAvailable">基线胜率</th>
+            <th v-if="baselineAvailable">胜率差</th>
+            <th>中位数</th>
+            <th>均值</th>
+            <th>p10</th>
+            <th>p25</th>
+            <th>p75</th>
+            <th>p90</th>
+            <th>MFE</th>
+            <th>MAE</th>
+            <th v-if="baselineAvailable">vs 随机基线（中位数差 / 百分位）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="row in aggregateRows" :key="row.horizon">
+            <td>T+{{ row.horizon }}</td>
+            <td>{{ row.sampleSize }}</td>
+            <td>{{ formatPercent(row.winRate) }}</td>
+            <td v-if="baselineAvailable">{{ formatPercent(baselineWinRate(row.horizon)) }}</td>
+            <td v-if="baselineAvailable">{{ formatWinRateDelta(winRateDelta(row.horizon)) }}</td>
+            <td>{{ formatPercent(row.median) }}</td>
+            <td>{{ formatPercent(row.mean) }}</td>
+            <td>{{ formatPercent(row.p10) }}</td>
+            <td>{{ formatPercent(row.p25) }}</td>
+            <td>{{ formatPercent(row.p75) }}</td>
+            <td>{{ formatPercent(row.p90) }}</td>
+            <td>{{ formatPercent(row.mfe) }}</td>
+            <td>{{ formatPercent(row.mae) }}</td>
+            <td v-if="baselineAvailable">
+              <span v-for="cmp in comparisonRows.filter(item => item.horizon === row.horizon)" :key="cmp.horizon">
+                {{ formatPercent(cmp.medianDelta) }} /
+                {{ cmp.baselinePercentile === null ? '—' : cmp.baselinePercentile.toFixed(0) }}
+              </span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-if="store.insufficientSample" class="hint hint-warning">总体样本不足，胜率与均值不可用。</p>
+    </section>
+
     <!-- 扇形图 -->
     <section v-if="store.result" class="panel">
       <div class="section-header">
@@ -647,61 +702,6 @@ onBeforeUnmount(() => {
           :zones="previewZones"
         />
       </div>
-    </section>
-
-    <!-- 统计表 -->
-    <section v-if="store.result" class="panel table-panel">
-      <div class="section-header">
-        <h2 class="section-title">周期统计</h2>
-        <span class="section-subtitle">
-          命中样本 {{ store.hitCount }} 条
-          <template v-if="baselineAvailable"> · 基线样本 {{ store.result.baseline.sampleSize }}</template>
-        </span>
-      </div>
-      <table class="result-table">
-        <thead>
-          <tr>
-            <th>周期</th>
-            <th>样本数</th>
-            <th>命中胜率</th>
-            <th v-if="baselineAvailable">基线胜率</th>
-            <th v-if="baselineAvailable">胜率差</th>
-            <th>中位数</th>
-            <th>均值</th>
-            <th>p10</th>
-            <th>p25</th>
-            <th>p75</th>
-            <th>p90</th>
-            <th>MFE</th>
-            <th>MAE</th>
-            <th v-if="baselineAvailable">vs 随机基线（中位数差 / 百分位）</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in aggregateRows" :key="row.horizon">
-            <td>T+{{ row.horizon }}</td>
-            <td>{{ row.sampleSize }}</td>
-            <td>{{ formatPercent(row.winRate) }}</td>
-            <td v-if="baselineAvailable">{{ formatPercent(baselineWinRate(row.horizon)) }}</td>
-            <td v-if="baselineAvailable">{{ formatWinRateDelta(winRateDelta(row.horizon)) }}</td>
-            <td>{{ formatPercent(row.median) }}</td>
-            <td>{{ formatPercent(row.mean) }}</td>
-            <td>{{ formatPercent(row.p10) }}</td>
-            <td>{{ formatPercent(row.p25) }}</td>
-            <td>{{ formatPercent(row.p75) }}</td>
-            <td>{{ formatPercent(row.p90) }}</td>
-            <td>{{ formatPercent(row.mfe) }}</td>
-            <td>{{ formatPercent(row.mae) }}</td>
-            <td v-if="baselineAvailable">
-              <span v-for="cmp in comparisonRows.filter(item => item.horizon === row.horizon)" :key="cmp.horizon">
-                {{ formatPercent(cmp.medianDelta) }} /
-                {{ cmp.baselinePercentile === null ? '—' : cmp.baselinePercentile.toFixed(0) }}
-              </span>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-if="store.insufficientSample" class="hint hint-warning">总体样本不足，胜率与均值不可用。</p>
     </section>
 
     <!-- 同行业 vs 非同行业 -->

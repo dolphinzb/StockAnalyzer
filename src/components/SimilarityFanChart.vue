@@ -33,7 +33,24 @@ const wrapperRef = ref<HTMLDivElement | null>(null);
 let rafId: number | null = null;
 let resizeObserver: ResizeObserver | null = null;
 
-const PADDING = { left: 52, right: 14, top: 30, bottom: 26 };
+const PADDING = { left: 52, right: 14, top: 34, bottom: 26 };
+
+/**
+ * 分位带与曲线配色
+ *
+ * 四个信息层用不同色相区分（紫 / 青 / 靛 / 琥珀 / 绿），
+ * 避免只用同色系不同透明度导致「几条线糊在一起」。
+ */
+const COLORS = {
+  outerFill: 'rgba(139, 92, 246, 0.14)',
+  outerStroke: 'rgba(139, 92, 246, 0.55)',
+  innerFill: 'rgba(13, 148, 136, 0.24)',
+  innerStroke: 'rgba(13, 148, 136, 0.85)',
+  median: '#4338ca',
+  baseline: '#d97706',
+  actual: '#15803d',
+  axis: 'rgba(128, 128, 128, 0.9)',
+} as const;
 
 interface Point {
   x: number;
@@ -149,7 +166,23 @@ function draw(): void {
     return points;
   };
 
-  const drawBand = (upper: Point[], lower: Point[], fill: string): void => {
+  /** 曲线端点小圆点：单周期时线退化为点，靠它让位置可读 */
+  const drawDots = (points: Point[], color: string, radius = 3): void => {
+    ctx.fillStyle = color;
+    for (const point of points) {
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+
+  const drawBand = (
+    upper: Point[],
+    lower: Point[],
+    fill: string,
+    stroke: string,
+    dash: number[] = []
+  ): void => {
     if (upper.length === 0 || lower.length === 0) return;
     ctx.beginPath();
     ctx.moveTo(upper[0].x, upper[0].y);
@@ -158,11 +191,27 @@ function draw(): void {
     ctx.closePath();
     ctx.fillStyle = fill;
     ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1;
+    ctx.setLineDash(dash);
+    ctx.stroke();
+    ctx.setLineDash([]);
   };
 
-  // 主分位带
-  drawBand(seriesPoints(stat => stat.p90), seriesPoints(stat => stat.p10), 'rgba(59, 130, 246, 0.12)');
-  drawBand(seriesPoints(stat => stat.p75), seriesPoints(stat => stat.p25), 'rgba(59, 130, 246, 0.22)');
+  // 主分位带：外层 p10~p90 紫色浅带，内层 p25~p75 青色深带
+  drawBand(
+    seriesPoints(stat => stat.p90),
+    seriesPoints(stat => stat.p10),
+    COLORS.outerFill,
+    COLORS.outerStroke,
+    [3, 3]
+  );
+  drawBand(
+    seriesPoints(stat => stat.p75),
+    seriesPoints(stat => stat.p25),
+    COLORS.innerFill,
+    COLORS.innerStroke
+  );
 
   // 基线 p25~p75 虚线带
   const baseline = props.baseline;
@@ -176,32 +225,36 @@ function draw(): void {
       lower.push({ x, y: yOf(stat.p25) });
     });
     if (upper.length > 0) {
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.9)';
-      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = COLORS.baseline;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([6, 4]);
       ctx.beginPath();
       upper.forEach((point, index) => (index === 0 ? ctx.moveTo(point.x, point.y) : ctx.lineTo(point.x, point.y)));
       for (const point of [...lower].reverse()) ctx.lineTo(point.x, point.y);
       ctx.closePath();
       ctx.stroke();
       ctx.setLineDash([]);
+      drawDots([...upper, ...lower], COLORS.baseline, 2.5);
     }
   }
 
-  // 中位线
+  // 中位线（实线加粗 + 端点圆点，与两条分位带明显区分）
   const medianPoints = seriesPoints(stat => stat.median);
   if (medianPoints.length > 0) {
-    ctx.strokeStyle = 'rgb(37, 99, 235)';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = COLORS.median;
+    ctx.lineWidth = 2.5;
     ctx.beginPath();
     medianPoints.forEach((point, index) => (index === 0 ? ctx.moveTo(point.x, point.y) : ctx.lineTo(point.x, point.y)));
     ctx.stroke();
+    drawDots(medianPoints, COLORS.median, 3);
   }
 
-  // 实际走势（虚线，缺失处断开）
+  // 实际走势（绿色虚线，缺失处断开；单周期时用圆点标出）
   if (props.actual.length > 0) {
-    ctx.strokeStyle = 'rgb(234, 88, 12)';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([4, 3]);
+    const actualPoints: Point[] = [];
+    ctx.strokeStyle = COLORS.actual;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 3]);
     ctx.beginPath();
     let started = false;
     props.actual.forEach((value, index) => {
@@ -211,6 +264,7 @@ function draw(): void {
       }
       const x = xOf(props.horizons[index] ?? index);
       const y = yOf(value);
+      actualPoints.push({ x, y });
       if (!started) {
         ctx.moveTo(x, y);
         started = true;
@@ -220,32 +274,73 @@ function draw(): void {
     });
     ctx.stroke();
     ctx.setLineDash([]);
+    drawDots(actualPoints, COLORS.actual, 3.5);
   }
 
-  // 图例
+  // 图例：色带用「填充色块」，曲线用「同款线型」，避免只看颜色区分
+  type LegendItem = {
+    label: string;
+    kind: 'band' | 'line';
+    color: string;
+    fill?: string;
+    dash?: number[];
+    width?: number;
+  };
+  const legend: LegendItem[] = [
+    { label: 'p10~p90', kind: 'band', color: COLORS.outerStroke, fill: COLORS.outerFill, dash: [3, 3] },
+    { label: 'p25~p75', kind: 'band', color: COLORS.innerStroke, fill: COLORS.innerFill },
+    { label: '中位数', kind: 'line', color: COLORS.median, width: 2.5 },
+  ];
+  if (props.baseline) {
+    legend.push({ label: '随机基线 p25~p75', kind: 'line', color: COLORS.baseline, width: 1.6, dash: [6, 4] });
+  }
+  if (props.actual.length > 0) {
+    legend.push({ label: '实际走势', kind: 'line', color: COLORS.actual, width: 2, dash: [5, 3] });
+  }
+
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  const legend: Array<{ label: string; color: string }> = [
-    { label: 'p10~p90', color: 'rgb(147, 197, 253)' },
-    { label: 'p25~p75', color: 'rgb(96, 165, 250)' },
-    { label: '中位数', color: 'rgb(37, 99, 235)' },
-  ];
-  if (props.baseline) legend.push({ label: '随机基线 p25~p75', color: 'rgb(148, 163, 184)' });
-  if (props.actual.length > 0) legend.push({ label: '实际走势', color: 'rgb(234, 88, 12)' });
-
-  let legendX = PADDING.left;
-  const legendY = 12;
   ctx.font = '11px sans-serif';
+  const legendRowHeight = 16;
+  const legendRight = width - PADDING.right;
+  let legendX = PADDING.left;
+  let legendY = 12;
+
   for (const item of legend) {
-    ctx.strokeStyle = item.color;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(legendX, legendY);
-    ctx.lineTo(legendX + 14, legendY);
-    ctx.stroke();
+    const textWidth = ctx.measureText(item.label).width;
+    const itemWidth = 16 + 6 + textWidth + 14;
+    if (legendX + itemWidth > legendRight && legendX > PADDING.left) {
+      legendX = PADDING.left;
+      legendY += legendRowHeight;
+    }
+
+    if (item.kind === 'band') {
+      ctx.fillStyle = item.fill ?? item.color;
+      ctx.fillRect(legendX, legendY - 4.5, 16, 9);
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = 1;
+      ctx.setLineDash(item.dash ?? []);
+      ctx.strokeRect(legendX + 0.5, legendY - 4, 15, 8);
+      ctx.setLineDash([]);
+    } else {
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = item.width ?? 2;
+      ctx.setLineDash(item.dash ?? []);
+      ctx.beginPath();
+      ctx.moveTo(legendX, legendY);
+      ctx.lineTo(legendX + 16, legendY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // 线型端点小点，呼应图中的端点标记
+      ctx.fillStyle = item.color;
+      ctx.beginPath();
+      ctx.arc(legendX + 8, legendY, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     ctx.fillStyle = 'rgba(107, 114, 128, 1)';
-    ctx.fillText(item.label, legendX + 18, legendY);
-    legendX += 18 + ctx.measureText(item.label).width + 14;
+    ctx.fillText(item.label, legendX + 22, legendY);
+    legendX += itemWidth;
   }
 }
 

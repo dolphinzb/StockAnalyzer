@@ -48,6 +48,8 @@ export const usePatternSimilarityStore = defineStore('patternSimilarity', () => 
   const params = ref<PatternSimilarityParams>({ ...DEFAULT_PARAMS });
   const result = ref<PatternSimilarityResult | null>(null);
   const running = ref(false);
+/** 取消已发出、等待主进程返回部分结果（按钮显示"正在停止…"） */
+const stopping = ref(false);
   const progress = ref<PatternSimilarityProgress | null>(null);
   const error = ref<string | null>(null);
   const selectedHit = ref<SimilarityHit | null>(null);
@@ -160,6 +162,7 @@ export const usePatternSimilarityStore = defineStore('patternSimilarity', () => 
       error.value = caught instanceof Error ? caught.message : String(caught);
     } finally {
       running.value = false;
+      stopping.value = false;
       requestId.value = null;
     }
   }
@@ -197,14 +200,20 @@ export const usePatternSimilarityStore = defineStore('patternSimilarity', () => 
     }
   }
 
-  /** 取消当前检索（主进程返回已完成部分） */
+  /** 取消当前检索（worker 收到标志位后 200 ms 级停止并返回已完成部分） */
   async function cancel(): Promise<void> {
     const api = window.analysisAPI;
     const id = requestId.value;
-    if (!api || !id) {
+    if (!api || !id || stopping.value) {
       return;
     }
-    await api.cancel(id);
+    stopping.value = true;
+    try {
+      await api.cancel(id);
+    } catch (caught) {
+      error.value = caught instanceof Error ? caught.message : String(caught);
+      stopping.value = false;
+    }
   }
 
   /** 选中命中（null 表示清除） */
@@ -222,6 +231,7 @@ export const usePatternSimilarityStore = defineStore('patternSimilarity', () => 
     params,
     result,
     running,
+    stopping,
     progress,
     error,
     selectedHit,

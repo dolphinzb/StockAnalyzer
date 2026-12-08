@@ -52,7 +52,7 @@ import {
   type SimilarityBar,
 } from '../../shared/analysis/similarity';
 import { isSameIndustry } from '../../shared/utils/securities';
-import type { MarketDatabase } from '../marketDatabase';
+import type { MarketDatabase } from '../marketDatabaseCore';
 import {
   getSecurity,
   hasStName,
@@ -185,6 +185,8 @@ interface InternalHit {
   context: PatternSimilarityHitContext;
   forwardReturns: Array<number | null>;
   risk: PathRisk;
+  /** 后续路径（扫描时就地降采样，分页不再回库） */
+  path: number[];
 }
 
 /** 运行参数 */
@@ -466,6 +468,9 @@ export function runPatternSimilarity(options: PatternSimilarityRunOptions): Patt
 
         const forward = forwardReturns(bars, window.endIndex, request.horizons);
         const risk = mfeMae(bars, window.endIndex, maxHorizon);
+        // 扫描时 bars 就在手上，顺手算 path（20 个数字）；
+        // 分页阶段不再回主进程读库，消除二次卡顿
+        const path = downsamplePath(bars, window.endIndex, maxHorizon);
 
         const context: PatternSimilarityHitContext = {
           trend: classifyTrend(bars, window.startIndex),
@@ -496,6 +501,7 @@ export function runPatternSimilarity(options: PatternSimilarityRunOptions): Patt
             context,
             forwardReturns: forward,
             risk,
+            path,
           },
         });
       }
@@ -584,7 +590,7 @@ export function runPatternSimilarity(options: PatternSimilarityRunOptions): Patt
       industryPeer,
       context: { ...hit.context, marketRegime: regimeAt(hit.startDate) },
       forwardReturns: hit.forwardReturns,
-      path: [],
+      path: hit.path,
       mfe: hit.risk.mfe,
       mae: hit.risk.mae,
       mfeDay: hit.risk.mfeDay,
@@ -690,41 +696,7 @@ export function runPatternSimilarity(options: PatternSimilarityRunOptions): Patt
   };
 }
 
-/** 为页内命中生成后续路径（按标的重用序列，只处理当前页） */
-function attachPaths(
-  db: MarketDatabase,
-  request: ResolvedPatternSimilarityRequest,
-  items: readonly SimilarityHit[]
-): SimilarityHit[] {
-  if (items.length === 0) {
-    return [];
-  }
-  const maxHorizon = request.horizons[request.horizons.length - 1];
-  const barsCache = new Map<string, SimilarityBar[]>();
-  const pathByKey = new Map<string, number[]>();
-
-  return items.map(hit => {
-    const key = `${hit.stockCode}@${hit.endDate}`;
-    const cached = pathByKey.get(key);
-    if (cached) {
-      return { ...hit, path: cached };
-    }
-    let bars = barsCache.get(hit.stockCode);
-    if (!bars) {
-      bars = truncateToAsOf(
-        toSimilarityBars(readAdjustedDaily(db, hit.stockCode, 'qfq')),
-        request.asOfDate
-      );
-      barsCache.set(hit.stockCode, bars);
-    }
-    const endIndex = bars.findIndex(bar => bar.tradeDate === hit.endDate);
-    const path = endIndex < 0 ? [] : downsamplePath(bars, endIndex, maxHorizon);
-    pathByKey.set(key, path);
-    return { ...hit, path };
-  });
-}
-
-/** 分页读取命中明细的参数 */
+/** 分页读取命中明细的参数（`db` 仅为兼容旧签名保留，路径已预计算不再回库） */
 export interface PatternSimilarityHitsOptions {
   db: MarketDatabase;
   query: PatternSimilarityHitsQuery;
@@ -733,11 +705,11 @@ export interface PatternSimilarityHitsOptions {
 /**
  * 按偏移读取命中明细
  *
- * 只读取最近一次检索的缓存，不重新扫描；路径在本次调用内按页生成。
- * 缓存失效（进程重启或从未检索）时抛可读错误，由页面提示重新检索。
+ * 只读取最近一次检索的缓存，不重新扫描；path 已在扫描阶段预计算，
+ * 这里是纯内存切片。缓存失效（进程重启或已发起新检索）时抛可读错误。
  */
 export function readPatternSimilarityHits(options: PatternSimilarityHitsOptions): PatternSimilarityHitsPage {
-  const { db, query } = options;
+  const { query } = options;
   const run = lastRun;
   if (!run || run.requestId !== query.requestId) {
     throw new Error('检索结果已失效（进程重启或已发起新检索），请重新检索');
@@ -750,8 +722,23 @@ export function readPatternSimilarityHits(options: PatternSimilarityHitsOptions)
     requestId: run.requestId,
     offset,
     total,
-    items: attachPaths(db, run.request, page),
+    items: page,
   };
+}
+
+/**
+ * 主进程侧登记一次检索结果（worker 模式专用）
+ *
+ * worker 完成后把 `result.request` 与全量命中交给主进程，
+ * 使 `analysis:pattern-similarity:hits` 分页通道照常工作。
+ */
+export function registerLastRun(request: ResolvedPatternSimilarityRequest, hits: SimilarityHit[]): void {
+  lastRun = { requestId: request.requestId, request, hits };
+}
+
+/** 读取 worker 内最近一次检索的全量命中（worker 完成后回传用） */
+export function getLastRunHits(): SimilarityHit[] | null {
+  return lastRun ? lastRun.hits : null;
 }
 
 /** 命中中位数（供测试/页面复用的便捷函数） */

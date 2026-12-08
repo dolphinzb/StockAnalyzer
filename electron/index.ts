@@ -5,6 +5,7 @@ import { join } from 'path';
 import type {
   AppConfig,
   IndustrySyncRequest,
+  PatternSimilarityProgress,
   IndustrySyncStatus,
   KlinePeriod,
   MarketKlineBar,
@@ -38,7 +39,7 @@ import {
   type UpdateStockInput,
   type UpdateTradeInput
 } from './database';
-import { closeMarketDatabase, getMarketDb, initMarketDatabase } from './marketDatabase';
+import { closeMarketDatabase, getMarketDatabasePath, getMarketDb, initMarketDatabase } from './marketDatabase';
 import {
   createDefaultFetchText,
   getMarketSyncService,
@@ -55,8 +56,13 @@ import type { MarketHttpFetch } from './services/marketUniverseService';
 import {
   cancelPatternSimilarity,
   readPatternSimilarityHits,
+  registerLastRun,
   runPatternSimilarity,
 } from './services/analysisService';
+import {
+  cancelPatternSimilarityInWorker,
+  runPatternSimilarityInWorker,
+} from './services/analysisRuntime';
 import { readMarketKline, searchSecurities } from './services/marketRepository';
 import { readWatchlistKline } from './services/watchlistKline';
 import {
@@ -1288,15 +1294,16 @@ handleValidated('kline:get-trade-records', SCHEMAS.klineGetTradeRecords, async (
 });
 
 /**
- * 形态相似性检索（主进程批量扫描）
+ * 形态相似性检索
  *
- * 同步计算：全市场扫描期间主进程会短暂占用，进度通过事件推送、可随时取消。
- * 失败（复权序列缺失、窗口不足）以可读错误抛回渲染进程，不返回空结果冒充实测。
+ * 默认在 worker 线程执行：主进程只转发进度与结果，窗口/取消全程可响应。
+ * `SIM_ANALYSIS_INLINE=1` 可回退到主进程同步执行（排障用，取消在该模式下仍受主进程调度限制）。
+ * 失败（复权序列缺失、窗口不足、执行体异常）以可读错误抛回渲染进程，不返回空结果冒充实测。
  */
 handleValidated(
   'analysis:pattern-similarity:run',
   SCHEMAS.analysisPatternSimilarityRun,
-  (event, request: PatternSimilarityRequest) => {
+  async (event, request: PatternSimilarityRequest) => {
     log.info(
       'IPC: analysis:pattern-similarity:run',
       request.stockCode,
@@ -1305,14 +1312,25 @@ handleValidated(
     );
     const sender = (event as { sender?: { send?: (channel: string, payload: unknown) => void } } | null)
       ?.sender;
+    const onProgress = (progress: PatternSimilarityProgress): void => {
+      sender?.send?.('analysis:pattern-similarity:progress', progress);
+    };
     try {
-      return runPatternSimilarity({
-        db: getMarketDb(),
+      if (process.env.SIM_ANALYSIS_INLINE === '1') {
+        return runPatternSimilarity({
+          db: getMarketDb(),
+          request,
+          onProgress,
+        });
+      }
+      const outcome = await runPatternSimilarityInWorker({
+        dbPath: getMarketDatabasePath(),
         request,
-        onProgress: progress => {
-          sender?.send?.('analysis:pattern-similarity:progress', progress);
-        },
+        onProgress,
       });
+      // 命中随 done 一次性回传，登记到主进程分页缓存（契约与旧路径一致）
+      registerLastRun(outcome.result.request, outcome.hits);
+      return outcome.result;
     } catch (error) {
       log.error(
         'IPC analysis:pattern-similarity:run error:',
@@ -1323,7 +1341,7 @@ handleValidated(
   }
 );
 
-/** 分页读取命中明细（不重新扫描，仅从最近一次结果按偏移取） */
+/** 分页读取命中明细（path 已在扫描时预计算，纯内存切片） */
 handleValidated(
   'analysis:pattern-similarity:hits',
   SCHEMAS.analysisPatternSimilarityHits,
@@ -1338,7 +1356,11 @@ handleValidated(
   SCHEMAS.analysisPatternSimilarityCancel,
   (_event, requestId: string) => {
     log.info('IPC: analysis:pattern-similarity:cancel', requestId);
-    cancelPatternSimilarity(requestId);
+    const signalled = cancelPatternSimilarityInWorker(requestId);
+    if (signalled === 'none') {
+      // inline 回退模式或检索已结束
+      cancelPatternSimilarity(requestId);
+    }
   }
 );
 

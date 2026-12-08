@@ -494,7 +494,14 @@ onBeforeUnmount(() => {
         <button class="btn btn-primary" :disabled="store.running" @click="handleRun">
           {{ store.running ? '检索中…' : '开始检索' }}
         </button>
-        <button v-if="store.running" class="btn btn-secondary" @click="handleCancel">取消</button>
+        <button
+          v-if="store.running"
+          class="btn btn-secondary"
+          :disabled="store.stopping"
+          @click="handleCancel"
+        >
+          {{ store.stopping ? '正在停止…' : '取消' }}
+        </button>
         <button v-if="store.hasResult" class="btn btn-ghost" :disabled="store.running" @click="store.resetParams()">
           重置参数
         </button>

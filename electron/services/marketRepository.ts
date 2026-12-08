@@ -23,7 +23,7 @@ import {
   setMarketMeta,
   transactionMarket,
   type MarketDatabase,
-} from '../marketDatabase';
+} from '../marketDatabaseCore';
 import {
   aggregateAdjustedBars,
   aggregateBars,

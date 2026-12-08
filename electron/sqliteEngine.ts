@@ -10,10 +10,26 @@
  */
 
 import BetterSqlite3 from 'better-sqlite3';
-import log from 'electron-log';
 
 /** SQL 值类型 */
 export type SqlValue = string | number | null | Uint8Array;
+
+/**
+ * SQLite 引擎的可注入日志器
+ *
+ * 默认 no-op：worker_threads 等非 Electron 环境无法加载 electron-log，
+ * 主进程初始化时注入 electron-log，worker 不注入。
+ */
+export interface SqliteLogger {
+  debug(message: string): void;
+}
+
+let sqliteLogger: SqliteLogger = { debug: () => {} };
+
+/** 注入日志器；传 null 恢复为 no-op（worker 场景） */
+export function setSqliteLogger(next: SqliteLogger | null): void {
+  sqliteLogger = next ?? { debug: () => {} };
+}
 
 /** 查询结果（与 sql.js 的 QueryExecResult 结构一致，便于业务层按行下标取值） */
 export interface QueryExecResult {
@@ -54,15 +70,24 @@ export class SqliteDatabase implements DatabaseLike {
 
   /**
    * @param filename 数据库文件路径，或 ':memory:' 表示内存库
+   * @param options.readonly 只读打开（worker 场景）；此时 fileMustExist 强制为 true，
+   *        且不执行任何写型 PRAGMA（错误被吞掉，由外层 try/catch 兜底）
    */
-  constructor(filename: string) {
-    this.db = new BetterSqlite3(filename);
+  constructor(filename: string, options: { readonly?: boolean } = {}) {
+    const readonly = options.readonly === true;
+    const driverOptions: Record<string, unknown> = { readonly, fileMustExist: readonly };
+    if (readonly) {
+      driverOptions.timeout = 5000;
+    }
+    this.db = new BetterSqlite3(filename, driverOptions as never);
     for (const [name, value] of DEFAULT_PRAGMAS) {
       try {
         this.db.pragma(`${name} = ${value}`);
       } catch (error) {
-        // 内存库不支持 WAL，忽略即可
-        log.debug(`PRAGMA ${name} 设置未生效: ${error instanceof Error ? error.message : String(error)}`);
+        // 内存库与只读库不支持写型 PRAGMA，忽略即可
+        sqliteLogger.debug(
+          `PRAGMA ${name} 设置未生效: ${error instanceof Error ? error.message : String(error)}`
+        );
       }
     }
   }

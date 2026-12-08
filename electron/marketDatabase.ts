@@ -11,20 +11,31 @@ import { app } from 'electron';
 import log from 'electron-log';
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { basename, join } from 'path';
-import { SqliteDatabase, type DatabaseLike, type SqlValue } from './sqliteEngine';
+import { SqliteDatabase } from './sqliteEngine';
+import {
+  MARKET_PRAGMAS,
+  setDefaultMarketDatabase,
+  queryMarketRows,
+  queryMarketValue,
+  executeMarket,
+  setMarketMeta,
+  type MarketDatabase,
+} from './marketDatabaseCore';
 import { getMarketMigrationsDir, runMigrations } from './migrations';
 
-/** 行情库句柄类型（引擎最小接口，测试可注入内存库） */
-export type MarketDatabase = DatabaseLike;
-
-/** 行情库额外 PRAGMA：WAL + 适中的 fsync + 长锁等待 + 64MB WAL 上限 */
-const MARKET_PRAGMAS: Array<[string, string | number]> = [
-  ['journal_mode', 'WAL'],
-  ['synchronous', 'NORMAL'],
-  ['busy_timeout', 10000],
-  ['journal_size_limit', 64 * 1024 * 1024],
-  ['temp_store', 'MEMORY'],
-];
+/**
+ * 基础访问层已抽到 `marketDatabaseCore.ts`（无 electron 依赖，供 worker 复用）；
+ * 这里 re-export 保持既有调用点不变。
+ */
+export {
+  executeMarket,
+  getMarketMeta,
+  queryMarketRows,
+  queryMarketValue,
+  setMarketMeta,
+  transactionMarket,
+} from './marketDatabaseCore';
+export type { MarketDatabase } from './marketDatabaseCore';
 
 let marketDb: MarketDatabase | null = null;
 
@@ -74,6 +85,8 @@ export async function initMarketDatabase(): Promise<void> {
 
   const fileExisted = existsSync(dbPath);
   marketDb = openMarketDatabase(dbPath, !fileExisted);
+  // 注册默认句柄（core 层），既有 queryMarketRows/executeMarket 等调用无需传 target
+  setDefaultMarketDatabase(marketDb);
   checkpointMarketDatabase();
   log.info('行情库初始化完成');
 }
@@ -101,6 +114,7 @@ export function closeMarketDatabase(): void {
     log.error('关闭行情库失败:', error);
   } finally {
     marketDb = null;
+    setDefaultMarketDatabase(null);
   }
 }
 
@@ -117,103 +131,6 @@ export function checkpointMarketDatabase(target?: MarketDatabase): void {
     database.run('PRAGMA wal_checkpoint(TRUNCATE)');
   } catch (error) {
     log.debug(`行情库 WAL checkpoint 未生效: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
-/**
- * 查询并返回行数组
- */
-export function queryMarketRows(
-  sql: string,
-  params: unknown[] = [],
-  target?: MarketDatabase
-): SqlValue[][] {
-  const database = target ?? getMarketDb();
-  const result = params.length > 0 ? database.exec(sql, params as never) : database.exec(sql);
-  if (result.length === 0) {
-    return [];
-  }
-  return result[0].values as SqlValue[][];
-}
-
-/**
- * 查询首行首列
- */
-export function queryMarketValue<T = SqlValue>(
-  sql: string,
-  params: unknown[] = [],
-  target?: MarketDatabase
-): T | null {
-  const rows = queryMarketRows(sql, params, target);
-  if (rows.length === 0 || rows[0].length === 0) {
-    return null;
-  }
-  return rows[0][0] as T;
-}
-
-/**
- * 执行写语句并返回受影响行数
- */
-export function executeMarket(
-  sql: string,
-  params: unknown[] = [],
-  target?: MarketDatabase
-): number {
-  const database = target ?? getMarketDb();
-  if (params.length > 0) {
-    database.run(sql, params as never);
-  } else {
-    database.run(sql);
-  }
-  return database.getRowsModified();
-}
-
-/**
- * 在单个事务内执行；抛错回滚并向上抛出
- * 行情库写入一律走本函数，保证「单任务事务」语义
- */
-export function transactionMarket<T>(fn: () => T, target?: MarketDatabase): T {
-  const database = target ?? getMarketDb();
-  database.run('BEGIN');
-  try {
-    const result = fn();
-    database.run('COMMIT');
-    return result;
-  } catch (error) {
-    try {
-      database.run('ROLLBACK');
-    } catch (rollbackError) {
-      log.error('transactionMarket: 回滚失败', rollbackError);
-    }
-    throw error;
-  }
-}
-
-/** 读取单个 meta 值 */
-export function getMarketMeta(key: string, target?: MarketDatabase): string | null {
-  return queryMarketValue<string>('SELECT value FROM meta WHERE key = ?', [key], target);
-}
-
-/**
- * 写入/覆盖 meta 键值
- * @param entries 键值对（值为 null 时删除该键）
- */
-export function setMarketMeta(
-  entries: Record<string, string | number | null>,
-  target?: MarketDatabase
-): void {
-  const now = Math.floor(Date.now() / 1000);
-  for (const [key, value] of Object.entries(entries)) {
-    if (value === null) {
-      executeMarket('DELETE FROM meta WHERE key = ?', [key], target);
-      continue;
-    }
-    executeMarket(
-      `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      [key, String(value), now],
-      target
-    );
   }
 }
 

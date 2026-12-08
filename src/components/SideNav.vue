@@ -65,6 +65,12 @@ const navItems: NavItem[] = [
     iconPath: 'M12 2l3 3-3 3-3-3 3-3zM7 14l-3 3 3 3 3-3-3-3zM17 14l-3 3 3 3 3-3-3-3zM12 10l-4 4h8l-4-4z'
   },
   {
+    id: 'pattern-similarity',
+    label: '形态相似',
+    // 相似曲线图标：两条平行波动曲线
+    iconPath: 'M3 17c3-8 6-8 9 0s6 8 9 0M3 9c3 4 6 4 9 0s6-4 9 0'
+  },
+  {
     id: 'securities-directory',
     label: '股票列表',
     // 证券名录/列表图标：带行号的清单

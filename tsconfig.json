@@ -42,6 +42,7 @@
     "src/**/*.vue",
     "shared/types/**/*.ts",
     "shared/patterns/**/*.ts",
+    "shared/analysis/**/*.ts",
     "shared/utils/**/*.ts"
   ]
 }

@@ -14,6 +14,7 @@ import SettingsView from './views/SettingsView.vue'
 import WatchlistView from './views/WatchlistView.vue'
 import FundManagementView from './views/FundManagementView.vue'
 import PatternScanView from './views/PatternScanView.vue'
+import PatternSimilarityView from './views/PatternSimilarityView.vue'
 import SecuritiesDirectoryView from './views/SecuritiesDirectoryView.vue'
 import MarketKlineView from './views/MarketKlineView.vue'
 import MarketDataView from './views/MarketDataView.vue'
@@ -28,6 +29,7 @@ const viewComponents = {
   'historical-trades': HistoricalTradesView,
   'fund-management': FundManagementView,
   'pattern-scan': PatternScanView,
+  'pattern-similarity': PatternSimilarityView,
   'securities-directory': SecuritiesDirectoryView,
   'market-kline': MarketKlineView,
   'market-data': MarketDataView,

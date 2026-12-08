@@ -106,6 +106,18 @@ export interface ChartLayout {
   dateAxisTop: number;
 }
 
+/** 区间高亮（形态窗口 / 命中片段后续区间），用于相似性分析页 */
+export interface ChartZone {
+  /** 起始数据索引（含） */
+  startIndex: number;
+  /** 结束数据索引（含） */
+  endIndex: number;
+  /** 填充色（rgba 字符串），两种用途使用不同颜色 */
+  fill: string;
+  /** 边框色（可选） */
+  stroke?: string;
+}
+
 /**
  * 按副图数量计算纵向布局。
  *
@@ -257,6 +269,8 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
   let tradeRecords: TradeRecord[] = [];
   /** 当前形态命中（来自 setPatternMarkers，独立于交易标注） */
   let patternHits: PatternHit[] = [];
+  /** 当前区间高亮（来自 setZones，绘制在蜡烛图下层） */
+  let zones: ChartZone[] = [];
   /** 拖动状态 */
   let isDragging = false;
   let dragStartX = 0;
@@ -347,6 +361,16 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
   function clearPatternMarkers(): void {
     patternHits = [];
     patternMarkerAreas = [];
+    requestRedraw();
+  }
+
+  /**
+   * 设置区间高亮（形态窗口与后续区间）
+   *
+   * 只影响背景绘制，不改变蜡烛与标注的既有语义；索引越界部分会被裁剪。
+   */
+  function setZones(next: ChartZone[]): void {
+    zones = next;
     requestRedraw();
   }
 
@@ -493,6 +517,9 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     // 绘制坐标轴网格线
     drawGrid(ctx, chartWidth, layout);
 
+    // 绘制区间高亮（背景层，位于蜡烛图之下）
+    drawZones(ctx, visibleStart, visibleKlines.length, chartWidth, layout, dynamicCandleStep);
+
     // 绘制蜡烛图（使用动态步长）
     drawCandles(ctx, visibleKlines, layout.mainHeight, adjustedPriceMin, adjustedPriceRange, dynamicCandleStep);
 
@@ -549,6 +576,49 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
       ctx.moveTo(0, y);
       ctx.lineTo(chartWidth, y);
       ctx.stroke();
+    }
+  }
+
+  /**
+   * 绘制区间高亮背景
+   *
+   * 仅覆盖当前可见范围，越界索引自动裁剪；主图与成交量区各画一段，
+   * 便于在缩放/平移后仍能看出「哪一段是形态窗口」。
+   */
+  function drawZones(
+    ctx: CanvasRenderingContext2D,
+    visibleStart: number,
+    visibleCount: number,
+    chartWidth: number,
+    layout: ChartLayout,
+    step: number
+  ): void {
+    if (zones.length === 0 || visibleCount <= 0) {
+      return;
+    }
+    const visibleEnd = visibleStart + visibleCount - 1;
+
+    for (const zone of zones) {
+      const start = Math.max(zone.startIndex, visibleStart);
+      const end = Math.min(zone.endIndex, visibleEnd);
+      if (end < start) {
+        continue;
+      }
+      const x = (start - visibleStart) * step;
+      const width = Math.min(chartWidth - x, (end - start + 1) * step);
+      if (width <= 0) {
+        continue;
+      }
+
+      ctx.fillStyle = zone.fill;
+      ctx.fillRect(x, CHART_CONFIG.PADDING_TOP, width, layout.mainHeight);
+      ctx.fillRect(x, layout.volumeTop, width, layout.volumeHeight);
+
+      if (zone.stroke) {
+        ctx.strokeStyle = zone.stroke;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 0.5, CHART_CONFIG.PADDING_TOP + 0.5, width - 1, layout.mainHeight - 1);
+      }
     }
   }
 
@@ -1609,6 +1679,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     // 清理形态标注状态（避免组件卸载后悬空引用）
     patternHits = [];
     patternMarkerAreas = [];
+    zones = [];
     hoveredIndex = null;
     paneTops.value = [];
     // 重置缩放级别
@@ -1636,6 +1707,7 @@ export function useKlineChart(canvasRef: Ref<HTMLCanvasElement | null>) {
     setMaSeries,
     setPatternMarkers,
     clearPatternMarkers,
+    setZones,
     scrollToIndex,
     drawChart,
     onMouseDown,

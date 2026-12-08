@@ -4,9 +4,13 @@ import fs from 'fs';
 import { join } from 'path';
 import type {
   AppConfig,
+  IndustrySyncRequest,
+  PatternSimilarityProgress,
+  IndustrySyncStatus,
   KlinePeriod,
   MarketKlineBar,
   MarketKlineQuery,
+  PatternSimilarityRequest,
   SecuritiesDirectoryPage,
   SecuritiesDirectoryQuery,
 } from '../shared/types';
@@ -35,12 +39,30 @@ import {
   type UpdateStockInput,
   type UpdateTradeInput
 } from './database';
-import { closeMarketDatabase, getMarketDb, initMarketDatabase } from './marketDatabase';
+import { closeMarketDatabase, getMarketDatabasePath, getMarketDb, initMarketDatabase } from './marketDatabase';
 import {
+  createDefaultFetchText,
   getMarketSyncService,
   recoverInterruptedMarketSync,
   stopMarketDataSync
 } from './services/marketDataSyncService';
+import {
+  cancelIndustrySync,
+  getIndustrySyncSnapshot,
+  isIndustrySyncRunning,
+  syncIndustries,
+} from './services/industryService';
+import type { MarketHttpFetch } from './services/marketUniverseService';
+import {
+  cancelPatternSimilarity,
+  readPatternSimilarityHits,
+  registerLastRun,
+  runPatternSimilarity,
+} from './services/analysisService';
+import {
+  cancelPatternSimilarityInWorker,
+  runPatternSimilarityInWorker,
+} from './services/analysisRuntime';
 import { readMarketKline, searchSecurities } from './services/marketRepository';
 import { readWatchlistKline } from './services/watchlistKline';
 import {
@@ -1056,7 +1078,12 @@ handleValidated('market:sync:start', SCHEMAS.marketSyncStart, async () => {
 handleValidated('market:sync:refresh-universe', SCHEMAS.marketSyncRefreshUniverse, async () => {
   log.info('IPC: market:sync:refresh-universe');
   try {
-    return await getMarketSyncService().refreshUniverse();
+    const result = await getMarketSyncService().refreshUniverse();
+    // 刷新成功后自动补齐新增标的的行业，用户无需再点行业相关按钮
+    if (result.success) {
+      void syncIndustryAfterUniverseRefresh();
+    }
+    return result;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.error('IPC market:sync:refresh-universe error:', message);
@@ -1137,6 +1164,106 @@ handleValidated(
   }
 );
 
+/** 行业同步复用的默认 HTTP 实现（首次使用时创建，避免进程启动即建立连接池） */
+let industryFetchText: MarketHttpFetch | null = null;
+function getIndustryFetchText(): MarketHttpFetch {
+  if (!industryFetchText) {
+    industryFetchText = createDefaultFetchText();
+  }
+  return industryFetchText;
+}
+
+/**
+ * 证券池刷新完成后补齐行业
+ *
+ * 证券池刷新是异步调度的，刷新接口返回时名录可能尚未写完，
+ * 因此先等待调度器空闲，再以 `missing` 模式补齐新增标的，避免读到旧名录。
+ */
+async function syncIndustryAfterUniverseRefresh(): Promise<void> {
+  const deadline = Date.now() + 30 * 60 * 1000;
+  while (getMarketSyncService().isRunning() && Date.now() < deadline) {
+    await new Promise<void>(resolve => setTimeout(resolve, 2000));
+  }
+  if (isIndustrySyncRunning()) {
+    log.info('证券池刷新后跳过行业补齐：已有行业任务在执行');
+    return;
+  }
+  try {
+    await syncIndustries(getMarketDb(), { fetchText: getIndustryFetchText() }, { mode: 'missing' });
+  } catch (error) {
+    log.error(
+      '证券池刷新后补齐行业失败:',
+      error instanceof Error ? error.message : String(error)
+    );
+  }
+}
+
+/** 空覆盖率状态：行情库未初始化或查询失败时返回，避免界面崩溃 */
+function emptyIndustryStatus(error?: string): IndustrySyncStatus {
+  if (error) {
+    log.warn('IPC market:industry:status fallback:', error);
+  }
+  return {
+    running: false,
+    mode: null,
+    processed: 0,
+    total: 0,
+    startedAt: null,
+    abortedReason: null,
+    coverage: {
+      total: 0,
+      success: 0,
+      failed: 0,
+      skipped: 0,
+      missing: 0,
+      lastSyncedAt: null,
+      staleCount: 0,
+    },
+  };
+}
+
+/**
+ * 启动行业同步（后台执行，立即返回）
+ *
+ * 全量同步约需数十分钟，不能阻塞 IPC 调用；进度由 `market:industry:status` 轮询获取。
+ */
+handleValidated(
+  'market:industry:sync',
+  SCHEMAS.marketIndustrySync,
+  (_event, request: IndustrySyncRequest) => {
+    log.info('IPC: market:industry:sync', request?.mode ?? 'missing');
+    if (isIndustrySyncRunning()) {
+      return { success: false, error: '行业同步已在进行中' };
+    }
+    try {
+      void syncIndustries(getMarketDb(), { fetchText: getIndustryFetchText() }, request ?? {}).catch(
+        error => {
+          log.error('行业同步失败:', error instanceof Error ? error.message : String(error));
+        }
+      );
+      return { success: true };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.error('IPC market:industry:sync error:', message);
+      return { success: false, error: message };
+    }
+  }
+);
+
+handleValidated('market:industry:status', SCHEMAS.marketIndustryStatus, () => {
+  log.debug('IPC: market:industry:status');
+  try {
+    return getIndustrySyncSnapshot(getMarketDb());
+  } catch (error) {
+    return emptyIndustryStatus(error instanceof Error ? error.message : String(error));
+  }
+});
+
+handleValidated('market:industry:cancel', SCHEMAS.marketIndustryCancel, () => {
+  log.info('IPC: market:industry:cancel');
+  cancelIndustrySync();
+});
+
 /**
  * 获取K线图展示数据（支持周期与前复权/不复权）
  * 数据来源为行情库 market_data.db；周期为必填参数，缺省不兜底为日线
@@ -1165,6 +1292,77 @@ handleValidated('kline:get-trade-records', SCHEMAS.klineGetTradeRecords, async (
     throw error;
   }
 });
+
+/**
+ * 形态相似性检索
+ *
+ * 默认在 worker 线程执行：主进程只转发进度与结果，窗口/取消全程可响应。
+ * `SIM_ANALYSIS_INLINE=1` 可回退到主进程同步执行（排障用，取消在该模式下仍受主进程调度限制）。
+ * 失败（复权序列缺失、窗口不足、执行体异常）以可读错误抛回渲染进程，不返回空结果冒充实测。
+ */
+handleValidated(
+  'analysis:pattern-similarity:run',
+  SCHEMAS.analysisPatternSimilarityRun,
+  async (event, request: PatternSimilarityRequest) => {
+    log.info(
+      'IPC: analysis:pattern-similarity:run',
+      request.stockCode,
+      request.scope ?? 'market',
+      request.windowLength ?? 20
+    );
+    const sender = (event as { sender?: { send?: (channel: string, payload: unknown) => void } } | null)
+      ?.sender;
+    const onProgress = (progress: PatternSimilarityProgress): void => {
+      sender?.send?.('analysis:pattern-similarity:progress', progress);
+    };
+    try {
+      if (process.env.SIM_ANALYSIS_INLINE === '1') {
+        return runPatternSimilarity({
+          db: getMarketDb(),
+          request,
+          onProgress,
+        });
+      }
+      const outcome = await runPatternSimilarityInWorker({
+        dbPath: getMarketDatabasePath(),
+        request,
+        onProgress,
+      });
+      // 命中随 done 一次性回传，登记到主进程分页缓存（契约与旧路径一致）
+      registerLastRun(outcome.result.request, outcome.hits);
+      return outcome.result;
+    } catch (error) {
+      log.error(
+        'IPC analysis:pattern-similarity:run error:',
+        error instanceof Error ? error.message : String(error)
+      );
+      throw error;
+    }
+  }
+);
+
+/** 分页读取命中明细（path 已在扫描时预计算，纯内存切片） */
+handleValidated(
+  'analysis:pattern-similarity:hits',
+  SCHEMAS.analysisPatternSimilarityHits,
+  (_event, query: { requestId: string; offset: number; limit?: number }) => {
+    log.debug('IPC: analysis:pattern-similarity:hits', query.requestId, query.offset, query.limit ?? 50);
+    return readPatternSimilarityHits({ db: getMarketDb(), query });
+  }
+);
+
+handleValidated(
+  'analysis:pattern-similarity:cancel',
+  SCHEMAS.analysisPatternSimilarityCancel,
+  (_event, requestId: string) => {
+    log.info('IPC: analysis:pattern-similarity:cancel', requestId);
+    const signalled = cancelPatternSimilarityInWorker(requestId);
+    if (signalled === 'none') {
+      // inline 回退模式或检索已结束
+      cancelPatternSimilarity(requestId);
+    }
+  }
+);
 
 /**
  * 展示启动失败提示并退出应用

@@ -7,7 +7,7 @@
  * 数据获取与加载/空态、周期复权控件、证券搜索由宿主负责。
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
-import { useKlineChart, type KlineTooltipInfo, type TooltipInfo } from '../composables/useKlineChart';
+import { useKlineChart, type ChartZone, type KlineTooltipInfo, type TooltipInfo } from '../composables/useKlineChart';
 import { useIndicatorConfig } from '../composables/useIndicatorConfig';
 import { computeIndicatorSeries, type IndicatorBundle } from '../../shared/indicators';
 import IndicatorSettingsDialog from './IndicatorSettingsDialog.vue';
@@ -37,6 +37,8 @@ const props = withDefaults(defineProps<{
   showPatternMarkers?: boolean;
   /** 形态命中 */
   patternHits?: PatternHit[];
+  /** 区间高亮（形态窗口 / 后续区间） */
+  zones?: ChartZone[];
   /** 交易记录 */
   trades?: TradeRecord[];
 }>(), {
@@ -44,6 +46,7 @@ const props = withDefaults(defineProps<{
   showTradeMarkers: false,
   showPatternMarkers: false,
   patternHits: () => [],
+  zones: () => [],
   trades: () => [],
 });
 
@@ -73,6 +76,7 @@ function applyData(): void {
   } else {
     chart.clearPatternMarkers();
   }
+  chart.setZones(props.zones);
 }
 
 watch(
@@ -97,6 +101,12 @@ watch(
     if (props.showPatternMarkers) chart.setPatternMarkers(props.patternHits);
     else chart.clearPatternMarkers();
   },
+  { deep: true },
+);
+
+watch(
+  () => props.zones,
+  zones => chart.setZones(zones ?? []),
   { deep: true },
 );
 
@@ -234,6 +244,11 @@ function formatPercent(value: number): string {
   const sign = value > 0 ? '+' : value < 0 ? '-' : '';
   return `${sign}${Math.abs(value).toFixed(pricePrecision.value)}%`;
 }
+
+/** 宿主可直接滚动定位（相似性页命中联动） */
+defineExpose({
+  scrollToIndex: (index: number): void => chart.scrollToIndex(index),
+});
 
 onBeforeUnmount(() => {
   chart.destroy();

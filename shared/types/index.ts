@@ -1188,6 +1188,8 @@ export interface SecuritiesDirectoryItem {
   name: string;
   exchange: 'SH' | 'SZ' | 'BJ';
   type: SecuritiesDirectoryType;
+  /** 当前行业分类；未同步或确认无行业时为 null */
+  industry: string | null;
   listDate: string | null;
   delistDate: string | null;
   isActive: boolean;
@@ -1241,6 +1243,58 @@ export interface MarketDataAPI {
   refreshSuspensions(): Promise<MarketSyncControlResult>;
   listSecurities(query?: SecuritiesDirectoryQuery): Promise<SecuritiesDirectoryPage>;
   queryKline(query: MarketKlineQuery): Promise<MarketKlineBar[]>;
+}
+
+/** 行业同步模式：补齐缺失 / 全量重刷 */
+export type IndustrySyncMode = 'missing' | 'all';
+
+/** 行业同步请求 */
+export interface IndustrySyncRequest {
+  /** 同步模式，默认 missing */
+  mode?: IndustrySyncMode;
+  /** 固定请求速率（req/s）；缺省走「单并发 + 1~2 秒随机间隔」，仅调试/测试使用 */
+  rps?: number;
+  /** 并发在途请求数，缺省 1；行业接口按页浏览，加大并发只会提高被风控的概率 */
+  concurrency?: number;
+  /** 是否把此前失败的标的重新纳入，默认 false */
+  forceRetryFailed?: boolean;
+}
+
+/** 行业覆盖率（只统计个股，场内基金不参与行业同步） */
+export interface IndustryCoverage {
+  /** 个股总数 */
+  total: number;
+  /** 已写入行业数 */
+  success: number;
+  /** 最近一次失败数 */
+  failed: number;
+  /** 接口确认查不到行业（多为退市股）数量 */
+  skipped: number;
+  /** 行业仍为空的标的数 */
+  missing: number;
+  /** 最近一次成功同步时间（epoch 秒） */
+  lastSyncedAt: number | null;
+  /** 超过陈旧阈值仍需刷新的标的数 */
+  staleCount: number;
+}
+
+/** 行业同步运行态与覆盖率 */
+export interface IndustrySyncStatus {
+  running: boolean;
+  mode: IndustrySyncMode | null;
+  processed: number;
+  total: number;
+  startedAt: number | null;
+  /** 上次同步被熔断的原因；未被熔断时为 null */
+  abortedReason: string | null;
+  coverage: IndustryCoverage;
+}
+
+/** 行业数据 API（preload 暴露） */
+export interface IndustryAPI {
+  sync(request?: IndustrySyncRequest): Promise<MarketSyncControlResult>;
+  getStatus(): Promise<IndustrySyncStatus>;
+  cancel(): Promise<void>;
 }
 
 /**
@@ -1493,6 +1547,281 @@ export interface GridSimulationResult {
   tradeCount: number;
 }
 
+// ==================== 形态相似性分析 ====================
+
+/** 检索范围：本股历史 / 全市场 */
+export type SimilarityScope = 'stock' | 'market';
+
+/** 前置趋势分档 */
+export type TrendBucket = 'up' | 'down' | 'flat';
+
+/** 波动率分档 */
+export type VolatilityBucket = 'low' | 'mid' | 'high';
+
+/** 量能分档 */
+export type VolumeBucket = 'shrink' | 'normal' | 'expand';
+
+/** 市场环境分档 */
+export type MarketRegime = 'strong' | 'weak';
+
+/** 同行业判定级别：一级行业相等 / 全路径相等 */
+export type IndustryMatchLevel = 'primary' | 'full';
+
+/** 形态相似性检索请求（除 stockCode 外全部可选，缺省值由主进程决定） */
+export interface PatternSimilarityRequest {
+  /** 请求标识，用于进度事件与取消；缺省时由主进程生成 */
+  requestId?: string;
+  /** 当前标的代码（6 位数字） */
+  stockCode: string;
+  /** 截止交易日（YYYY-MM-DD），默认最新交易日 */
+  asOfDate?: string;
+  /** 形态窗口长度（K 线根数），默认 20 */
+  windowLength?: number;
+  /** 检索范围，默认 market */
+  scope?: SimilarityScope;
+  /** 形状相似度硬门槛，默认 0.9（实测 0.6 在全市场会命中数十万条、区分度过低） */
+  minShapeSimilarity?: number;
+  /** 返回条数上限；默认 0 表示不截断（返回全部命中），>0 时显式截断 */
+  topK?: number;
+  /** 后续周期（交易日），默认 [1, 3, 5, 10, 20] */
+  horizons?: number[];
+  /** 历史检索起点（YYYY-MM-DD），默认不限 */
+  rangeStart?: string;
+  /** 是否纳入退市标的，默认 true */
+  includeInactive?: boolean;
+  /** 行业分组口径（只用于统计分组，不参与排序），默认 primary */
+  industryMatchLevel?: IndustryMatchLevel;
+}
+
+/** 主进程解析缺省值后的请求（回显用，保证结果可复现） */
+export interface ResolvedPatternSimilarityRequest {
+  requestId: string;
+  stockCode: string;
+  asOfDate: string;
+  windowLength: number;
+  scope: SimilarityScope;
+  minShapeSimilarity: number;
+  topK: number;
+  horizons: number[];
+  rangeStart: string | null;
+  includeInactive: boolean;
+  industryMatchLevel: IndustryMatchLevel;
+}
+
+/** 命中片段的分层上下文 */
+export interface PatternSimilarityHitContext {
+  trend: TrendBucket;
+  volatility: VolatilityBucket;
+  volume: VolumeBucket;
+  marketRegime: MarketRegime;
+  /** 命中标的当前名称是否含 ST（按当前名称判定，非历史口径） */
+  isSt: boolean;
+}
+
+/**
+ * 单个周期的统计摘要
+ *
+ * 样本数小于门槛（10）时，结论性指标（mean/median/winRate/分位数/MFE/MAE）一律为 null，
+ * 由 `insufficientSample` 标记，避免把个位数样本当成结论。
+ */
+export interface ForwardReturnSummary {
+  horizon: number;
+  sampleSize: number;
+  mean: number | null;
+  median: number | null;
+  winRate: number | null;
+  p10: number | null;
+  p25: number | null;
+  p75: number | null;
+  p90: number | null;
+  /** 最大有利偏移（相对片段末根收盘价的最高涨幅） */
+  mfe: number | null;
+  /** 最大不利偏移（相对片段末根收盘价的最低跌幅） */
+  mae: number | null;
+  /** MFE 出现在第几根 K 线（1 起） */
+  mfeDay: number | null;
+  /** MAE 出现在第几根 K 线（1 起） */
+  maeDay: number | null;
+  /** 样本数低于门槛，结论性指标不可用 */
+  insufficientSample: boolean;
+}
+
+/** 命中片段 */
+export interface SimilarityHit {
+  stockCode: string;
+  stockName: string | null;
+  /** 形态窗口起始交易日 */
+  startDate: string;
+  /** 形态窗口结束交易日 */
+  endDate: string;
+  /** 相似度综合分 [0, 1]，不受行业加权影响 */
+  score: number;
+  /** 形状相关性 [0, 1] */
+  shapeSimilarity: number;
+  /** 幅度相对差 */
+  amplitudeDiff: number;
+  /** 波动率相对差 */
+  volatilityDiff: number;
+  /** 标的当前行业原文（可能为 null） */
+  industry: string | null;
+  /** 是否与当前标的同行业（只用于统计分组，不影响排序） */
+  industryPeer: boolean;
+  context: PatternSimilarityHitContext;
+  /** 各 horizon 的后续累计收益，与请求 horizons 一一对应；数据不足为 null */
+  forwardReturns: Array<number | null>;
+  /** 归一化后续路径（固定 20 点），数据不足时为空数组 */
+  path: number[];
+  /** 该片段的最大有利偏移 */
+  mfe: number | null;
+  /** 该片段的最大不利偏移 */
+  mae: number | null;
+  /** MFE 出现于第几根 */
+  mfeDay: number | null;
+  /** MAE 出现于第几根 */
+  maeDay: number | null;
+}
+
+/** 随机窗口基线 */
+export interface BaselineStats {
+  available: boolean;
+  sampleSize: number;
+  sampling: {
+    method: 'deterministic-stride';
+    perStockCap: number;
+    seedRule: 'hash(stockCode)';
+  };
+  /** 全体基线样本的分布 */
+  overall: ForwardReturnSummary[];
+  /** 按前置趋势分档 */
+  byTrend: Array<{ bucket: TrendBucket; stats: ForwardReturnSummary[] }>;
+}
+
+/** 命中样本与随机基线的对照 */
+export interface BaselineComparison {
+  bucket: 'overall' | TrendBucket;
+  horizon: number;
+  /** 命中样本中位数 */
+  hitMedian: number | null;
+  /** 基线中位数 */
+  baselineMedian: number | null;
+  /** 命中中位数 − 基线中位数 */
+  medianDelta: number | null;
+  /** 命中胜率 − 基线胜率 */
+  winRateDelta: number | null;
+  /** 命中中位数在基线分布中的经验百分位（0~100） */
+  baselinePercentile: number | null;
+}
+
+/** 单组胜率与 Wilson 95% 置信区间 */
+export interface PeerWinRateStats {
+  sampleSize: number;
+  winRate: number | null;
+  ciLower: number | null;
+  ciUpper: number | null;
+}
+
+/** 同行业 vs 非同行业的胜率对照（描述性统计，不做显著性检验） */
+export interface IndustryPeerComparison {
+  horizon: number;
+  sameIndustry: PeerWinRateStats;
+  otherIndustry: PeerWinRateStats;
+  /** 同行业胜率 − 非同行业胜率；任一组样本不足时为 null */
+  winRateDelta: number | null;
+  /** 任一组样本数 < 10 */
+  insufficientSample: boolean;
+}
+
+/** 形态相似性检索结果 */
+export interface PatternSimilarityResult {
+  request: ResolvedPatternSimilarityRequest;
+  current: {
+    stockCode: string;
+    stockName: string | null;
+    /** 当前标的行业原文 */
+    industry: string | null;
+    startDate: string;
+    endDate: string;
+    /** 窗口归一化序列（首项为 1） */
+    closeSeries: number[];
+  };
+  /** 首页命中明细（按 score 降序，最多 HIT_PAGE_SIZE 条，path 为空数组，按需分页读取） */
+  hits: SimilarityHit[];
+  /** 截断（topK>0）前的命中总数；默认 topK=0 时即全部命中数 */
+  totalHits: number;
+  /** 首页大小，供页面判断是否需要「加载更多」 */
+  hitPageSize: number;
+  /** 命中集合的总体分布 */
+  aggregate: ForwardReturnSummary[];
+  /** 条件分层统计 */
+  byCondition: Array<{
+    dimension: 'trend' | 'volatility' | 'volume' | 'marketRegime';
+    bucket: string;
+    stats: ForwardReturnSummary[];
+  }>;
+  /** 同行业 vs 非同行业的胜率对照（D13） */
+  industryComparison: IndustryPeerComparison[];
+  baseline: BaselineStats;
+  comparison: BaselineComparison[];
+  diagnostics: {
+    scannedStocks: number;
+    scannedWindows: number;
+    /** 复权因子缺失被剔除的标的数 */
+    excludedNoFactor: number;
+    /** 历史长度不足被剔除的标的数 */
+    excludedInsufficientHistory: number;
+    /** 候选池排除计数（只排除基金与北交所；不按 ST 过滤） */
+    excludedFund: number;
+    excludedBj: number;
+    /** 随机基线样本数 */
+    baselineSamples: number;
+    /** 最终命中集的行业构成 */
+    hitsSameIndustry: number;
+    hitsOtherIndustry: number;
+    hitsMissingIndustry: number;
+    elapsedMs: number;
+    truncated: boolean;
+  };
+  warnings: string[];
+}
+
+/** 检索进度事件（主进程推送） */
+export interface PatternSimilarityProgress {
+  requestId: string;
+  phase: 'scan' | 'aggregate';
+  processed: number;
+  total: number;
+  /** 0~100，单调不减 */
+  percent: number;
+}
+
+/** 分页读取命中明细的查询 */
+export interface PatternSimilarityHitsQuery {
+  requestId: string;
+  /** 起始偏移（0 起） */
+  offset: number;
+  /** 单页条数，1~200，默认 50 */
+  limit?: number;
+}
+
+/** 分页读取命中明细的返回 */
+export interface PatternSimilarityHitsPage {
+  requestId: string;
+  offset: number;
+  /** 命中总数（与 run 返回一致） */
+  total: number;
+  /** 该页命中（附带后续路径） */
+  items: SimilarityHit[];
+}
+
+/** 形态相似性分析 API（preload 暴露） */
+export interface AnalysisAPI {
+  runPatternSimilarity(request: PatternSimilarityRequest): Promise<PatternSimilarityResult>;
+  /** 按偏移读取命中明细（路径在此时按需生成） */
+  getHits(query: PatternSimilarityHitsQuery): Promise<PatternSimilarityHitsPage>;
+  cancel(requestId: string): Promise<void>;
+  onProgress(callback: (progress: PatternSimilarityProgress) => void): () => void;
+}
+
 declare global {
   interface Window {
     electronAPI: WindowAPI;
@@ -1505,6 +1834,7 @@ declare global {
     gridStrategyAPI: GridStrategyAPI;
     fundManagementAPI: FundManagementAPI;
     klineAPI: KlineAPI;
+    analysisAPI: AnalysisAPI;
   }
 }
 

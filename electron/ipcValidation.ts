@@ -485,4 +485,49 @@ export const SCHEMAS = {
       adjust: v.enumOf('query.adjust', ['none', 'qfq', 'hfq']),
     }),
   ],
+  // 行业同步：字段全部可选，缺省值由主进程决定；rps 上限与行情同步的 MAX_RPS 对齐
+  marketIndustrySync: [
+    v.object('request', {
+      mode: v.optional(v.enumOf('request.mode', ['missing', 'all']), 'missing'),
+      rps: v.optional(v.number('request.rps', { positive: true, max: 20 }), undefined),
+      concurrency: v.optional(v.number('request.concurrency', { integer: true, min: 1, max: 10 }), undefined),
+      forceRetryFailed: v.optional(v.boolean('request.forceRetryFailed'), false),
+    }),
+  ],
+  marketIndustryStatus: [],
+  marketIndustryCancel: [],
+  // 形态相似性检索：全部可选字段由主进程补缺省值，校验只负责类型与边界
+  analysisPatternSimilarityRun: [
+    v.object('request', {
+      requestId: v.optional(v.string('request.requestId', { maxLength: 64, pattern: /^[A-Za-z0-9-]+$/ }), undefined),
+      stockCode: v.string('request.stockCode', { minLength: 6, maxLength: 6, pattern: /^\d{6}$/ }),
+      asOfDate: v.optional(v.date('request.asOfDate'), undefined),
+      windowLength: v.optional(v.number('request.windowLength', { integer: true, min: 5, max: 120 }), 20),
+      scope: v.optional(v.enumOf('request.scope', ['stock', 'market']), 'market'),
+      minShapeSimilarity: v.optional(v.number('request.minShapeSimilarity', { min: 0, max: 1 }), 0.9),
+      // 0 = 不截断（默认），>0 时显式截断
+      topK: v.optional(v.number('request.topK', { integer: true, min: 0, max: 5000 }), 0),
+      horizons: v.optional(
+        v.arrayOf(
+          'request.horizons',
+          v.number('request.horizons[]', { integer: true, min: 1, max: 250 }),
+          { minLength: 1, maxLength: 10 }
+        ),
+        [1, 3, 5, 10, 20]
+      ),
+      rangeStart: v.optional(v.date('request.rangeStart'), undefined),
+      includeInactive: v.optional(v.boolean('request.includeInactive'), true),
+      industryMatchLevel: v.optional(v.enumOf('request.industryMatchLevel', ['primary', 'full']), 'primary'),
+    }),
+  ],
+  analysisPatternSimilarityHits: [
+    v.object('query', {
+      requestId: v.string('query.requestId', { minLength: 1, maxLength: 64, pattern: /^[A-Za-z0-9-]+$/ }),
+      offset: v.number('query.offset', { integer: true, min: 0 }),
+      limit: v.optional(v.number('query.limit', { integer: true, min: 1, max: 200 }), 50),
+    }),
+  ],
+  analysisPatternSimilarityCancel: [
+    v.string('requestId', { minLength: 1, maxLength: 64 }),
+  ],
 } satisfies Record<string, readonly Validator[]>;

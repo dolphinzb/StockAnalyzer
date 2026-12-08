@@ -316,6 +316,7 @@ onUnmounted(() => {
             <th>名称</th>
             <th>类型</th>
             <th>交易所</th>
+            <th>行业</th>
             <th>上市日期</th>
             <th>退市日期</th>
             <th>状态</th>
@@ -328,6 +329,7 @@ onUnmounted(() => {
             <td>{{ item.name }}</td>
             <td>{{ typeLabel(item.type) }}</td>
             <td>{{ exchangeLabel(item.exchange) }}</td>
+            <td>{{ item.industry ?? '—' }}</td>
             <td>{{ dateOrDash(item.listDate) }}</td>
             <td>{{ dateOrDash(item.delistDate) }}</td>
             <td>

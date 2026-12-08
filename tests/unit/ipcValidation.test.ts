@@ -304,6 +304,98 @@ describe('全市场 K 线查询入参校验', () => {
   });
 });
 
+describe('行业同步入参校验', () => {
+  it('缺省字段回落到默认值', () => {
+    const [checked] = validateArgs('market:industry:sync', SCHEMAS.marketIndustrySync, [
+      {},
+    ]) as [Record<string, unknown>];
+    expect(checked.mode).toBe('missing');
+    expect(checked.forceRetryFailed).toBe(false);
+    expect(checked.rps).toBeUndefined();
+  });
+
+  it('拒绝未知同步模式', () => {
+    expect(() =>
+      validateArgs('market:industry:sync', SCHEMAS.marketIndustrySync, [{ mode: 'fast' }])
+    ).toThrow(/request.mode/);
+  });
+
+  it('拒绝超出上限的请求速率', () => {
+    expect(() =>
+      validateArgs('market:industry:sync', SCHEMAS.marketIndustrySync, [{ rps: 100 }])
+    ).toThrow(/request.rps/);
+  });
+
+  it('拒绝非布尔的失败重试开关', () => {
+    expect(() =>
+      validateArgs('market:industry:sync', SCHEMAS.marketIndustrySync, [
+        { forceRetryFailed: 'yes' },
+      ])
+    ).toThrow(/request.forceRetryFailed/);
+  });
+});
+
+describe('形态相似性检索入参校验', () => {
+  it('缺省字段回落到默认值', () => {
+    const [request] = validateArgs(
+      'analysis:pattern-similarity:run',
+      SCHEMAS.analysisPatternSimilarityRun,
+      [{ stockCode: '600519' }]
+    ) as [Record<string, unknown>];
+
+    expect(request.windowLength).toBe(20);
+    expect(request.scope).toBe('market');
+    expect(request.minShapeSimilarity).toBe(0.9);
+    // 默认不截断（0 = 全部）
+    expect(request.topK).toBe(0);
+    expect(request.horizons).toEqual([1, 3, 5, 10, 20]);
+    expect(request.includeInactive).toBe(true);
+    expect(request.industryMatchLevel).toBe('primary');
+  });
+
+  it('拒绝非 6 位数字代码与非法行业判定级别', () => {
+    expect(() =>
+      validateArgs('analysis:pattern-similarity:run', SCHEMAS.analysisPatternSimilarityRun, [
+        { stockCode: '60051' },
+      ])
+    ).toThrow(/request.stockCode/);
+    expect(() =>
+      validateArgs('analysis:pattern-similarity:run', SCHEMAS.analysisPatternSimilarityRun, [
+        { stockCode: '600519', industryMatchLevel: 'industry' },
+      ])
+    ).toThrow(/request.industryMatchLevel/);
+  });
+
+  it('拒绝越界的门槛、条数与周期', () => {
+    expect(() =>
+      validateArgs('analysis:pattern-similarity:run', SCHEMAS.analysisPatternSimilarityRun, [
+        { stockCode: '600519', minShapeSimilarity: 1.2 },
+      ])
+    ).toThrow(/request.minShapeSimilarity/);
+    expect(() =>
+      validateArgs('analysis:pattern-similarity:run', SCHEMAS.analysisPatternSimilarityRun, [
+        { stockCode: '600519', topK: -1 },
+      ])
+    ).toThrow(/request.topK/);
+    expect(() =>
+      validateArgs('analysis:pattern-similarity:run', SCHEMAS.analysisPatternSimilarityRun, [
+        { stockCode: '600519', horizons: [0] },
+      ])
+    ).toThrow(/request.horizons/);
+  });
+
+  it('取消通道要求非空 requestId', () => {
+    expect(() =>
+      validateArgs('analysis:pattern-similarity:cancel', SCHEMAS.analysisPatternSimilarityCancel, [''])
+    ).toThrow(/requestId/);
+    expect(() =>
+      validateArgs('analysis:pattern-similarity:cancel', SCHEMAS.analysisPatternSimilarityCancel, [
+        'ps-abc123',
+      ])
+    ).not.toThrow();
+  });
+});
+
 describe('校验器职责边界', () => {
   it('不引入任何数据源端点常量或端点查询函数', () => {
     const source = readFileSync(new URL('../../electron/ipcValidation.ts', import.meta.url), 'utf8');

@@ -248,6 +248,7 @@ function formatPercent(value: number): string {
 /** 宿主可直接滚动定位（相似性页命中联动） */
 defineExpose({
   scrollToIndex: (index: number): void => chart.scrollToIndex(index),
+  drawChart: (): void => chart.drawChart(),
 });
 
 onBeforeUnmount(() => {

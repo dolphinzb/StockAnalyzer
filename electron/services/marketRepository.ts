@@ -2175,6 +2175,57 @@ export function getSecurityIndustry(
   };
 }
 
+/* ============================================================
+ * 形态相似性分析（只读）
+ *
+ * 只复用已有列与已有读取路径，不新增表、不新增迁移。
+ * ============================================================ */
+
+/** 相似性检索候选池 */
+export interface SimilarityCandidatePool {
+  /** 通过口径的标的 */
+  items: MarketSecurityRow[];
+  /** 因场内基金被排除的数量 */
+  excludedFund: number;
+  /** 因北交所被排除的数量 */
+  excludedBj: number;
+}
+
+/** 当前名称是否含 ST（含 \*ST / SST / S\*ST）；仅用于给命中打标签，不作为过滤条件 */
+export function hasStName(name: string): boolean {
+  return name.toUpperCase().includes('ST');
+}
+
+/**
+ * 构建形态相似性检索的候选池
+ *
+ * 口径（详见 design D4a）：
+ * - 排除场内基金（`isFund()` 为真，与 `type` 列同源）
+ * - 排除北交所（`exchange = 'BJ'`）
+ * - **不按 ST 过滤**：库内只有当前名称、没有历史 ST 状态，按名称过滤会误删当前 ST 标的的干净历史，
+ *   又漏掉已摘帽标的的 ST 时期，反而引入选择偏差；改为在命中上打标签
+ * - `is_active = 0` 的退市标的按 `includeInactive` 决定是否保留
+ */
+export function listSimilarityCandidates(
+  db: MarketDatabase,
+  options: { includeInactive: boolean }
+): SimilarityCandidatePool {
+  const rows = listSecurities(db, { activeOnly: !options.includeInactive });
+  const pool: SimilarityCandidatePool = { items: [], excludedFund: 0, excludedBj: 0 };
+  for (const row of rows) {
+    if (isFund(row.code) || row.type === 'FUND') {
+      pool.excludedFund += 1;
+      continue;
+    }
+    if (row.exchange === 'BJ') {
+      pool.excludedBj += 1;
+      continue;
+    }
+    pool.items.push(row);
+  }
+  return pool;
+}
+
 /** 写状态行（不开事务，由调用方保证事务边界） */
 function writeIndustryState(
   db: MarketDatabase,

@@ -1,6 +1,6 @@
 import { ref } from 'vue'
 
-export type ViewId = 'watchlist' | 'position' | 'grid' | 'historical-trades' | 'fund-management' | 'pattern-scan' | 'securities-directory' | 'market-kline' | 'market-data' | 'settings' | 'log'
+export type ViewId = 'watchlist' | 'position' | 'grid' | 'historical-trades' | 'fund-management' | 'pattern-scan' | 'pattern-similarity' | 'securities-directory' | 'market-kline' | 'market-data' | 'settings' | 'log'
 
 const currentViewId = ref<ViewId>('watchlist')
 

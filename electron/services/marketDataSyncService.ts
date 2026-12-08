@@ -1011,6 +1011,12 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           }
         }
       }
+      if (succeeded) {
+        // debug 级别：只走 console 传输（dev 终端可见），文件传输保留 info 及以上，批次明细不落盘
+        log.debug(
+          `搜狐批量日线预取成功（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}）`
+        );
+      }
       if (!succeeded && lastError !== undefined) {
         log.warn(
           `搜狐批量日线预取失败（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}），回退单股: ${describeSyncError(lastError)}`

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { AddTradeResult, CalculateOpenInput, CalculatePositionInput, ConfigAPI, CreateStrategyInput, FundManagementAPI, GridAPI, GridStrategyAPI, IndexData, KlineAPI, KlinePeriod, IndustryAPI, MarketDataAPI, MarketKlineQuery, OpenResult, PositionResult, PriceUpdate, TransferRecordInput, TransferRecordUpdate, UpdateStrategyInput, WindowAPI } from '../shared/types';
+import type { AddTradeResult, AnalysisAPI, CalculateOpenInput, CalculatePositionInput, ConfigAPI, CreateStrategyInput, FundManagementAPI, GridAPI, GridStrategyAPI, IndexData, KlineAPI, KlinePeriod, IndustryAPI, MarketDataAPI, MarketKlineQuery, OpenResult, PatternSimilarityProgress, PositionResult, PriceUpdate, TransferRecordInput, TransferRecordUpdate, UpdateStrategyInput, WindowAPI } from '../shared/types';
 
 // LogAPI 本地定义
 interface LogReadResult {
@@ -323,6 +323,18 @@ const industryAPI: IndustryAPI = {
   cancel: () => ipcRenderer.invoke('market:industry:cancel'),
 };
 
+// 形态相似性分析 API（主进程批量扫描 + 进度事件 + 取消）
+const analysisAPI: AnalysisAPI = {
+  runPatternSimilarity: (request) => ipcRenderer.invoke('analysis:pattern-similarity:run', request),
+  getHits: (query) => ipcRenderer.invoke('analysis:pattern-similarity:hits', query),
+  cancel: (requestId: string) => ipcRenderer.invoke('analysis:pattern-similarity:cancel', requestId),
+  onProgress: (callback: (progress: PatternSimilarityProgress) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: PatternSimilarityProgress) => callback(progress);
+    ipcRenderer.on('analysis:pattern-similarity:progress', handler);
+    return () => ipcRenderer.removeListener('analysis:pattern-similarity:progress', handler);
+  },
+};
+
 // 暴露所有 API 到渲染进程
 contextBridge.exposeInMainWorld('electronAPI', windowAPI);
 contextBridge.exposeInMainWorld('configAPI', configAPI);
@@ -337,3 +349,4 @@ contextBridge.exposeInMainWorld('fundManagementAPI', fundManagementAPI);
 contextBridge.exposeInMainWorld('klineAPI', klineAPI);
 contextBridge.exposeInMainWorld('marketDataAPI', marketDataAPI);
 contextBridge.exposeInMainWorld('industryAPI', industryAPI);
+contextBridge.exposeInMainWorld('analysisAPI', analysisAPI);

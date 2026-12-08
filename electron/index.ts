@@ -9,6 +9,7 @@ import type {
   KlinePeriod,
   MarketKlineBar,
   MarketKlineQuery,
+  PatternSimilarityRequest,
   SecuritiesDirectoryPage,
   SecuritiesDirectoryQuery,
 } from '../shared/types';
@@ -51,6 +52,11 @@ import {
   syncIndustries,
 } from './services/industryService';
 import type { MarketHttpFetch } from './services/marketUniverseService';
+import {
+  cancelPatternSimilarity,
+  readPatternSimilarityHits,
+  runPatternSimilarity,
+} from './services/analysisService';
 import { readMarketKline, searchSecurities } from './services/marketRepository';
 import { readWatchlistKline } from './services/watchlistKline';
 import {
@@ -1280,6 +1286,61 @@ handleValidated('kline:get-trade-records', SCHEMAS.klineGetTradeRecords, async (
     throw error;
   }
 });
+
+/**
+ * 形态相似性检索（主进程批量扫描）
+ *
+ * 同步计算：全市场扫描期间主进程会短暂占用，进度通过事件推送、可随时取消。
+ * 失败（复权序列缺失、窗口不足）以可读错误抛回渲染进程，不返回空结果冒充实测。
+ */
+handleValidated(
+  'analysis:pattern-similarity:run',
+  SCHEMAS.analysisPatternSimilarityRun,
+  (event, request: PatternSimilarityRequest) => {
+    log.info(
+      'IPC: analysis:pattern-similarity:run',
+      request.stockCode,
+      request.scope ?? 'market',
+      request.windowLength ?? 20
+    );
+    const sender = (event as { sender?: { send?: (channel: string, payload: unknown) => void } } | null)
+      ?.sender;
+    try {
+      return runPatternSimilarity({
+        db: getMarketDb(),
+        request,
+        onProgress: progress => {
+          sender?.send?.('analysis:pattern-similarity:progress', progress);
+        },
+      });
+    } catch (error) {
+      log.error(
+        'IPC analysis:pattern-similarity:run error:',
+        error instanceof Error ? error.message : String(error)
+      );
+      throw error;
+    }
+  }
+);
+
+/** 分页读取命中明细（不重新扫描，仅从最近一次结果按偏移取） */
+handleValidated(
+  'analysis:pattern-similarity:hits',
+  SCHEMAS.analysisPatternSimilarityHits,
+  (_event, query: { requestId: string; offset: number; limit?: number }) => {
+    log.debug('IPC: analysis:pattern-similarity:hits', query.requestId, query.offset, query.limit ?? 50);
+    return readPatternSimilarityHits({ db: getMarketDb(), query });
+  }
+);
+
+handleValidated(
+  'analysis:pattern-similarity:cancel',
+  SCHEMAS.analysisPatternSimilarityCancel,
+  (_event, requestId: string) => {
+    log.info('IPC: analysis:pattern-similarity:cancel', requestId);
+    cancelPatternSimilarity(requestId);
+  }
+);
 
 /**
  * 展示启动失败提示并退出应用

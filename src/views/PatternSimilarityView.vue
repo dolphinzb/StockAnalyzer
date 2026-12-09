@@ -9,7 +9,7 @@
  *
  * 文案约束：一律使用「相似历史片段后续行情分布」，不出现「预测概率 / 上涨概率 / 预测区间」。
  */
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import KlineChartPanel from '../components/KlineChartPanel.vue';
 import SimilarityFanChart from '../components/SimilarityFanChart.vue';
 import type { ChartZone } from '../composables/useKlineChart';
@@ -39,6 +39,26 @@ declare global {
 
 const store = usePatternSimilarityStore();
 
+// ----------------- 区块折叠状态 -----------------
+type SectionKey = 'current' | 'stats' | 'fan' | 'hits' | 'preview' | 'industry' | 'conditions' | 'notes';
+
+const DEFAULT_SECTION_OPEN: Readonly<Record<SectionKey, boolean>> = {
+  current: true,
+  stats: true,
+  fan: true,
+  hits: false,
+  preview: false,
+  industry: false,
+  conditions: false,
+  notes: false,
+};
+
+const sectionOpen = reactive<Record<SectionKey, boolean>>({ ...DEFAULT_SECTION_OPEN });
+
+function resetSections(): void {
+  Object.assign(sectionOpen, DEFAULT_SECTION_OPEN);
+}
+
 // ----------------- 标的搜索 -----------------
 const keywordInput = ref('');
 const candidates = ref<SecuritiesDirectoryItem[]>([]);
@@ -54,8 +74,19 @@ const currentError = ref<string | null>(null);
 const previewKlines = ref<KlineData[]>([]);
 const previewLoading = ref(false);
 const previewError = ref<string | null>(null);
-const previewPanel = ref<{ scrollToIndex: (index: number) => void } | null>(null);
-const currentPanel = ref<{ scrollToIndex: (index: number) => void } | null>(null);
+type KlinePanelHandle = { scrollToIndex: (index: number) => void; drawChart: () => void };
+const previewPanel = ref<KlinePanelHandle | null>(null);
+const currentPanel = ref<KlinePanelHandle | null>(null);
+
+/** 区块折叠：以浏览器原生 toggle 的 open 为准回写状态，展开时重绘图表 */
+async function onSectionToggle(key: SectionKey, event: Event): Promise<void> {
+  const open = (event.target as HTMLDetailsElement).open;
+  sectionOpen[key] = open;
+  if (!open) return;
+  if (key !== 'current' && key !== 'preview') return;
+  await nextTick();
+  (key === 'current' ? currentPanel : previewPanel).value?.drawChart();
+}
 
 /** 命中片段高亮配色：形态窗口 / 后续区间 */
 const ZONE_STYLE = {
@@ -177,6 +208,7 @@ async function handleRun(): Promise<void> {
     return;
   }
   await store.run(security.code);
+  resetSections();
 }
 
 async function handleCancel(): Promise<void> {
@@ -243,6 +275,12 @@ const previewZones = computed<ChartZone[]>(() => {
 });
 
 /** 切换命中：加载该标的日线并定位到片段起点 */
+/** 从命中列表点击：展开预览并加载该片段 */
+function onHitClick(hit: SimilarityHit): void {
+  sectionOpen.preview = true;
+  void loadPreview(hit);
+}
+
 async function loadPreview(hit: SimilarityHit | null): Promise<void> {
   store.selectHit(hit);
   previewError.value = null;
@@ -529,8 +567,8 @@ onBeforeUnmount(() => {
     </p>
 
     <!-- 当前形态 -->
-    <section class="panel chart-section">
-      <div class="section-header">
+    <details class="panel chart-section" :open="sectionOpen.current" @toggle="onSectionToggle('current', $event)">
+      <summary class="section-header">
         <h2 class="section-title">当前形态</h2>
         <span v-if="store.result" class="section-subtitle">
           {{ store.result.current.startDate }} ~ {{ store.result.current.endDate }}
@@ -538,7 +576,7 @@ onBeforeUnmount(() => {
           · 行业：{{ store.result.current.industry ?? '未同步' }}
         </span>
         <span v-else-if="selected" class="section-subtitle">选中标的后点击「开始检索」</span>
-      </div>
+      </summary>
       <p v-if="currentError" class="alert alert-danger">{{ currentError }}</p>
       <div v-else-if="currentLoading" class="chart-placeholder">加载中…</div>
       <div v-else-if="currentKlines.length === 0" class="chart-placeholder">
@@ -554,17 +592,17 @@ onBeforeUnmount(() => {
           :zones="currentZones"
         />
       </div>
-    </section>
+    </details>
 
     <!-- 统计表（放在分布图上方：先看关键数字，再看形状） -->
-    <section v-if="store.result" class="panel table-panel">
-      <div class="section-header">
+    <details v-if="store.result" class="panel table-panel" :open="sectionOpen.stats" @toggle="onSectionToggle('stats', $event)">
+      <summary class="section-header">
         <h2 class="section-title">周期统计</h2>
         <span class="section-subtitle">
           命中样本 {{ store.hitCount }} 条
           <template v-if="baselineAvailable"> · 基线样本 {{ store.result.baseline.sampleSize }}</template>
         </span>
-      </div>
+      </summary>
       <table class="result-table">
         <thead>
           <tr>
@@ -609,18 +647,18 @@ onBeforeUnmount(() => {
         </tbody>
       </table>
       <p v-if="store.insufficientSample" class="hint hint-warning">总体样本不足，胜率与均值不可用。</p>
-    </section>
+    </details>
 
     <!-- 扇形图 -->
-    <section v-if="store.result" class="panel">
-      <div class="section-header">
+    <details v-if="store.result" class="panel" :open="sectionOpen.fan" @toggle="onSectionToggle('fan', $event)">
+      <summary class="section-header">
         <h2 class="section-title">相似历史片段后续行情分布</h2>
         <span class="section-subtitle">
           命中 {{ diagnostics?.hitsSameIndustry ?? 0 }} 条同行业 /
           {{ diagnostics?.hitsOtherIndustry ?? 0 }} 条非同行业 /
           {{ diagnostics?.hitsMissingIndustry ?? 0 }} 条行业缺失
         </span>
-      </div>
+      </summary>
       <SimilarityFanChart
         :horizons="store.result.request.horizons"
         :summary="store.result.aggregate"
@@ -629,18 +667,18 @@ onBeforeUnmount(() => {
       />
       <p v-if="store.insufficientSample" class="hint hint-warning">样本不足，仅供观察，不给出胜率类结论。</p>
       <p v-if="!baselineAvailable" class="hint">随机基线不可用，未做对照。</p>
-    </section>
+    </details>
 
     <!-- 命中列表 -->
-    <section v-if="store.result" class="panel table-panel">
-      <div class="section-header">
+    <details v-if="store.result" class="panel table-panel" :open="sectionOpen.hits" @toggle="onSectionToggle('hits', $event)">
+      <summary class="section-header">
         <h2 class="section-title">命中片段</h2>
         <span class="section-subtitle">
           命中 {{ store.hitCount }} 条 · 扫描 {{ diagnostics?.scannedStocks ?? 0 }} 只 /
           {{ diagnostics?.scannedWindows ?? 0 }} 个窗口 · 耗时 {{ diagnostics?.elapsedMs ?? 0 }}ms
           <template v-if="diagnostics?.truncated"> · 结果已截断</template>
         </span>
-      </div>
+      </summary>
       <p v-if="store.hitCount === 0" class="hint">没有满足门槛的相似片段，可放宽形状门槛或换窗口长度。</p>
       <table v-else class="result-table">
         <thead>
@@ -657,7 +695,7 @@ onBeforeUnmount(() => {
             v-for="hit in store.hits"
             :key="`${hit.stockCode}@${hit.startDate}`"
             :class="{ active: store.selectedHit === hit }"
-            @click="loadPreview(hit)"
+            @click="onHitClick(hit)"
           >
             <td>
               <span class="stock-code">{{ hit.stockCode }}</span>
@@ -684,18 +722,18 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p v-else-if="store.totalHits > 0" class="hint">已显示全部 {{ store.totalHits }} 条命中。</p>
-    </section>
+    </details>
 
     <!-- 片段预览 -->
-    <section v-if="store.result && store.selectedHit" class="panel chart-section">
-      <div class="section-header">
+    <details v-if="store.result && store.selectedHit" class="panel chart-section" :open="sectionOpen.preview" @toggle="onSectionToggle('preview', $event)">
+      <summary class="section-header">
         <h2 class="section-title">片段预览</h2>
         <span class="section-subtitle">
           {{ store.selectedHit.stockCode }} {{ store.selectedHit.stockName ?? '' }}
           · {{ store.selectedHit.startDate }} ~ {{ store.selectedHit.endDate }}
           · 行业：{{ store.selectedHit.industry ?? '未同步' }}
         </span>
-      </div>
+      </summary>
       <p v-if="previewError" class="alert alert-danger">{{ previewError }}</p>
       <div v-else-if="previewLoading" class="chart-placeholder">加载中…</div>
       <div v-else-if="previewKlines.length === 0" class="chart-placeholder">暂无该标的日线数据</div>
@@ -709,18 +747,18 @@ onBeforeUnmount(() => {
           :zones="previewZones"
         />
       </div>
-    </section>
+    </details>
 
     <!-- 同行业 vs 非同行业 -->
-    <section v-if="store.result" class="panel table-panel">
-      <div class="section-header">
+    <details v-if="store.result" class="panel table-panel" :open="sectionOpen.industry" @toggle="onSectionToggle('industry', $event)">
+      <summary class="section-header">
         <h2 class="section-title">同行业 vs 非同行业</h2>
         <span class="section-subtitle">
           分组口径 {{ store.result.request.industryMatchLevel === 'primary' ? '一级行业' : '全路径' }} ·
           样本数不足 10 时不显示胜率
           <template v-if="store.result.request.scope === 'stock'"> · 本股范围无对照样本</template>
         </span>
-      </div>
+      </summary>
       <table class="result-table">
         <thead>
           <tr>
@@ -751,11 +789,11 @@ onBeforeUnmount(() => {
         命中样本之间存在相关性（同一标的多个窗口、同行业标的共享行业冲击），区间为描述性统计，
         不构成显著性结论。
       </p>
-    </section>
+    </details>
 
     <!-- 条件分层 -->
-    <section v-if="store.result" class="panel">
-      <div class="section-header">
+    <details v-if="store.result" class="panel" :open="sectionOpen.conditions" @toggle="onSectionToggle('conditions', $event)">
+      <summary class="section-header">
         <h2 class="section-title">条件分层</h2>
         <span class="section-subtitle">
           按前置趋势 / 波动率 / 量能 / 市场环境分层，桶内样本不足 10 条时不给结论
@@ -763,7 +801,7 @@ onBeforeUnmount(() => {
             ·（本股范围下「市场环境」由该股自身走势判定，参考意义有限）
           </template>
         </span>
-      </div>
+      </summary>
       <details v-for="group in conditionGroups" :key="group.dimension" class="condition-group">
         <summary>{{ group.label }}（{{ group.buckets.length }} 档）</summary>
         <p v-if="group.buckets.length === 0" class="hint">本次命中没有可用的分档样本。</p>
@@ -789,11 +827,13 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </details>
-    </section>
+    </details>
 
     <!-- 口径说明 -->
-    <section v-if="store.result" class="panel notes">
-      <h2 class="section-title">参数与口径</h2>
+    <details v-if="store.result" class="panel notes" :open="sectionOpen.notes" @toggle="onSectionToggle('notes', $event)">
+      <summary class="section-header">
+        <h2 class="section-title">参数与口径</h2>
+      </summary>
       <ul class="note-list">
         <li>
           窗口 {{ store.result.request.windowLength }} 根 · 范围
@@ -820,7 +860,7 @@ onBeforeUnmount(() => {
           本次扫描 {{ diagnostics?.scannedStocks ?? 0 }} 只标的，基线样本 {{ diagnostics?.baselineSamples ?? 0 }} 条。
         </li>
       </ul>
-    </section>
+    </details>
   </div>
 </template>
 
@@ -1014,9 +1054,39 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: var(--space-2);
   margin-bottom: var(--space-2);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+
+  &::-webkit-details-marker {
+    display: none;
+  }
+
+  &::before {
+    content: '';
+    flex: 0 0 auto;
+    align-self: center;
+    width: 6px;
+    height: 6px;
+    border-right: 1.5px solid var(--text-secondary);
+    border-bottom: 1.5px solid var(--text-secondary);
+    transform: rotate(-45deg);
+  }
+
+  > .section-subtitle {
+    margin-left: auto;
+  }
+}
+
+.panel[open] > .section-header::before {
+  transform: rotate(45deg);
+}
+
+.panel:not([open]) > .section-header {
+  margin-bottom: 0;
 }
 
 .section-title {

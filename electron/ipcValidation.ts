@@ -460,6 +460,7 @@ export const SCHEMAS = {
   klineGetTradeRecords: [v.string('stockCode', { minLength: 1, maxLength: 32 })],
   // 行情库同步控制通道均为无入参命令，参数由主进程内部决定
   marketSyncStatus: [],
+  marketSyncPendingTasks: [],
   marketSyncStart: [],
   marketSyncRefreshUniverse: [],
   marketSyncIncremental: [],

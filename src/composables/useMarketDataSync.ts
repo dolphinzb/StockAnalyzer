@@ -10,6 +10,7 @@
 import { onMounted, onUnmounted, ref } from 'vue';
 import type {
   MarketDataAPI,
+  MarketPendingTaskItem,
   MarketSuspensionStatus,
   MarketSyncControlResult,
   MarketSyncStatus,
@@ -46,6 +47,9 @@ export function useMarketDataSync() {
   const actionPending = ref<MarketControlAction | null>(null);
   const loadError = ref<string | null>(null);
   const suspensionError = ref<string | null>(null);
+  const pendingTasks = ref<MarketPendingTaskItem[]>([]);
+  const pendingTasksLoading = ref(false);
+  const pendingTasksError = ref<string | null>(null);
   const { showToast } = useToast();
 
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -101,6 +105,26 @@ export function useMarketDataSync() {
       suspensionError.value = null;
     } catch (error) {
       suspensionError.value = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /** 只读查询真实待补任务明细；不进入状态轮询、不触发同步控制 */
+  async function loadPendingTasks(): Promise<void> {
+    const target = api();
+    if (!target) {
+      pendingTasks.value = [];
+      pendingTasksError.value = '行情库接口不可用，请重启应用';
+      return;
+    }
+    pendingTasksLoading.value = true;
+    try {
+      pendingTasks.value = await target.getPendingTasks();
+      pendingTasksError.value = null;
+    } catch (error) {
+      pendingTasks.value = [];
+      pendingTasksError.value = error instanceof Error ? error.message : String(error);
+    } finally {
+      pendingTasksLoading.value = false;
     }
   }
 
@@ -230,6 +254,10 @@ export function useMarketDataSync() {
     actionPending,
     loadError,
     suspensionError,
+    pendingTasks,
+    pendingTasksLoading,
+    pendingTasksError,
+    loadPendingTasks,
     refresh,
     loadSuspensionStatus,
     refreshSuspensions,

@@ -1153,6 +1153,22 @@ export interface MarketSyncStatus {
   failedTasks: MarketFailedTask[];
 }
 
+/** 单条真实待补任务明细（market:sync:pending-tasks 返回体） */
+export interface MarketPendingTaskItem {
+  /** 任务键：`代码:raw_daily` */
+  taskKey: string;
+  /** 6 位证券代码 */
+  stockCode: string;
+  /** 证券名称 */
+  stockName: string | null;
+  /** 证券类型：股票 / 场内基金 */
+  securityType: SecuritiesDirectoryType | null;
+  /** 最后一次成功日期（YYYY-MM-DD） */
+  lastSuccessDate: string | null;
+  /** 缺失起始日（YYYY-MM-DD），含停牌日 */
+  firstMissingDate: string | null;
+}
+
 /** 同步控制命令返回体 */
 export interface MarketSyncControlResult {
   success: boolean;
@@ -1235,6 +1251,8 @@ export interface MarketKlineBar {
 /** 行情库管理 API（preload 暴露） */
 export interface MarketDataAPI {
   getStatus(): Promise<MarketSyncStatus>;
+  /** 真实待补任务明细（与 incrementalTaskCount 同口径） */
+  getPendingTasks(): Promise<MarketPendingTaskItem[]>;
   startFullBackfill(): Promise<MarketSyncControlResult>;
   refreshUniverse(): Promise<MarketSyncControlResult>;
   runIncremental(): Promise<MarketSyncControlResult>;

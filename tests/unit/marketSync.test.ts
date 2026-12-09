@@ -1759,6 +1759,74 @@ describe('手动增量补跑', () => {
   });
 });
 
+describe('真实待补任务明细', () => {
+  function seedMixedDb(): void {
+    seedIncrementalDb({ '600519': '2026-11-17', '000001': '2026-11-20' });
+    const fund: MarketSecurityInput = {
+      code: '510300',
+      exchange: 'SH',
+      name: '沪深300ETF',
+      listDate: '2012-05-28',
+      delistDate: null,
+      isActive: true,
+      codeSource: 'manual',
+      fetchedAt: 1,
+    };
+    saveSecurities(db, [fund], 1);
+    insertPendingTasks(db, [{ stockCode: fund.code, dataKind: 'raw_daily' }], 1);
+    markTaskSuccess(db, buildTaskKey(fund.code, 'raw_daily'), '2026-11-18', 1);
+  }
+
+  it('条数与 incrementalTaskCount 一致，字段完整且股票排在基金之前', () => {
+    seedMixedDb();
+    service = createMarketSyncService({ db, sdk: makeSdk().sdk, fetchText, now, sleep });
+
+    const items = service.getPendingTasks();
+    expect(items).toHaveLength(service.getStatus().incrementalTaskCount);
+    expect(items.map(item => item.stockCode)).toEqual(['600519', '000001', '510300']);
+    expect(items.map(item => item.securityType)).toEqual(['STOCK', 'STOCK', 'FUND']);
+    expect(items[0]).toMatchObject({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      lastSuccessDate: '2026-11-17',
+      firstMissingDate: '2026-11-18',
+    });
+  });
+
+  it('停牌覆盖任务不出现在明细中', () => {
+    seedIncrementalDb({ '600519': '2026-11-09', '000001': '2026-11-20' });
+    const openEvent: SuspensionEventRow = {
+      stockCode: '600519',
+      suspendDate: '2026-11-10',
+      expectedResumeDate: null,
+      actualResumeDate: null,
+      reason: '测试停牌',
+      source: 'test',
+      sourceUpdatedAt: null,
+      fetchedAt: 1,
+      updatedAt: 1,
+    };
+    service = createMarketSyncService({
+      db,
+      sdk: makeSdk().sdk,
+      fetchText,
+      now,
+      sleep,
+      suspension: suspensionOf([openEvent], 'ok'),
+    });
+
+    expect(service.getPendingTasks().map(item => item.stockCode)).toEqual(['000001']);
+    expect(service.getStatus().incrementalTaskCount).toBe(1);
+  });
+
+  it('没有真实缺口时返回空数组', () => {
+    seedIncrementalDb({ '600519': '2026-11-24', '000001': '2026-11-24' });
+    service = createMarketSyncService({ db, sdk: makeSdk().sdk, fetchText, now, sleep });
+
+    expect(service.getPendingTasks()).toEqual([]);
+  });
+});
+
 describe('刷新证券池', () => {
   function seedCompletedDb(): void {
     seedIncrementalDb({ '600519': '2026-11-24', '000001': '2026-11-24' });

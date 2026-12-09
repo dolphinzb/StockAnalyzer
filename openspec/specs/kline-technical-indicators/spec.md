@@ -63,27 +63,6 @@ TBD - created by archiving change add-kline-technical-indicators. Update Purpose
 - **WHEN** 主进程返回配置保存失败
 - **THEN** 界面恢复为保存前的指标参数，并展示失败原因
 
-### Requirement: 旧 MA 配置读取迁移
-
-当配置中不存在 `indicators` 段时，系统 SHALL 使用既有 `ma.lines` 作为 `indicators.ma`，其余指标取默认值；当 `indicators` 与 `ma` 同时存在时 MUST 以 `indicators` 为准。
-
-迁移 MUST NOT 改变用户已保存的 MA 线条顺序、颜色与可见性；`ma.lines` 为脏数据时 MUST 回落到默认 MA 配置，MUST NOT 导致启动失败。
-
-#### Scenario: 旧配置升级
-
-- **WHEN** 读取到旧配置 `{ ma: { lines: [{ period: 12, color: '#ffffff', visible: false }] } }` 且无 `indicators`
-- **THEN** 迁移后 `indicators.ma.lines` 与旧值完全一致，`subPanes` 为默认的 `['macd']`，MACD/KDJ/RSI/BOLL 使用默认参数
-
-#### Scenario: 新旧配置并存
-
-- **WHEN** 配置中同时存在 `ma.lines` 与 `indicators.ma.lines`
-- **THEN** 系统使用 `indicators.ma.lines`，忽略旧 `ma.lines`
-
-#### Scenario: 旧 MA 数据损坏
-
-- **WHEN** 旧配置的 `ma.lines` 含非法天数或非十六进制颜色
-- **THEN** `indicators.ma` 回落到默认 5/10/20/60，应用正常启动
-
 ### Requirement: EMA 与 MACD 计算口径
 
 系统 SHALL 按以下口径计算 EMA 与 MACD：

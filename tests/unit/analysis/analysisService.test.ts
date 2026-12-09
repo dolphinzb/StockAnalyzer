@@ -334,11 +334,9 @@ describe('runPatternSimilarity 集成', () => {
     expect(result.hits.length).toBe(Math.min(result.hitPageSize, result.totalHits));
 
     const first = readPatternSimilarityHits({
-      db,
       query: { requestId: result.request.requestId, offset: 0, limit: 10 },
     });
     const second = readPatternSimilarityHits({
-      db,
       query: { requestId: result.request.requestId, offset: 10, limit: 10 },
     });
 
@@ -380,7 +378,6 @@ describe('runPatternSimilarity 集成', () => {
     });
     expect(() =>
       readPatternSimilarityHits({
-        db,
         query: { requestId: `${result.request.requestId}-stale`, offset: 0, limit: 10 },
       })
     ).toThrow(/已失效/);

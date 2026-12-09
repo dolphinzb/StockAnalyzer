@@ -239,15 +239,14 @@ function normalizeSubPanes(value: unknown): SubIndicatorType[] {
 /**
  * 归一化指标配置。
  *
- * - `indicators` 缺失时用旧版 `ma.lines` 迁移 MA，其余指标取默认值
+ * - 只读取 `indicators` 段，缺失时各指标取默认值
  * - 逐字段范围校验，坏值回落默认值
  * - 副图最多 2 个且不重复；副图顺序即窗格顺序
  */
-function normalizeIndicatorsConfig(raw: unknown, legacyMa: unknown): IndicatorsConfig {
+function normalizeIndicatorsConfig(raw: unknown): IndicatorsConfig {
   const source = isRecord(raw) ? raw : {};
-  const maSource = isRecord(source.ma) ? source.ma : legacyMa;
   return {
-    ma: normalizeMaConfig(maSource),
+    ma: normalizeMaConfig(source.ma),
     boll: normalizeBollConfig(source.boll),
     macd: normalizeMacdConfig(source.macd),
     kdj: normalizeKdjConfig(source.kdj),
@@ -284,8 +283,7 @@ export function mergeWithDefaultConfig(raw: unknown): AppConfig {
     },
     // url 一律由 provider 派生，库中的历史地址（如东财单只端点）在读取时被纠正
     api: normalizeApiConfig(api.provider),
-    // 旧配置只有 ma 段时由 normalizeIndicatorsConfig 迁移为 indicators.ma
-    indicators: normalizeIndicatorsConfig(source.indicators, source.ma),
+    indicators: normalizeIndicatorsConfig(source.indicators),
   };
 }
 
@@ -472,7 +470,7 @@ export function saveConfig(config: AppConfig, target?: Database): boolean {
     const normalized: AppConfig = {
       ...config,
       api: normalizeApiConfig(config.api?.provider),
-      indicators: normalizeIndicatorsConfig(config.indicators, undefined),
+      indicators: normalizeIndicatorsConfig(config.indicators),
     };
     const configJson = JSON.stringify(normalized);
     execute("UPDATE config SET value = ?, updated_at = ? WHERE key = 'app_config'", [

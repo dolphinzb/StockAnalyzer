@@ -2,7 +2,7 @@
 
 **Capability**: market-data-sync  
 **Status**: Active  
-**Last Updated**: 2026-12-04
+**Last Updated**: 2026-12-09
 
 ## Purpose
 
@@ -295,22 +295,6 @@
 #### Scenario: 原始收盘价无效时跳过该日因子
 - **WHEN** 某交易日原始收盘价为 null 或非正
 - **THEN** 系统不写入该日因子，记录 `factor_invalid` 质量异常，原始日线导入继续进行
-
-### Requirement: 升级后按单任务口径继续已有回填
-
-系统 SHALL 在同步服务启动时把 `sync_state` 收敛到单任务口径：删除存量 `qfq_daily / hfq_daily` 任务行，保留 `raw_daily` 任务的 `last_success_date` 作为断点。系统 MUST NOT 重置已成功且因子完整的证券；仅当某证券 `raw_daily` 已成功但 `adjust_factors` 缺失或不完整时，系统 SHALL 将其日线任务重置为 `pending` 并记录日志，由下一次全量回填补算因子。
-
-#### Scenario: 旧库升级后不重复下载
-- **WHEN** 旧库中某证券 `raw_daily` 成功且 `adjust_factors` 覆盖其全部原始日线
-- **THEN** 升级后该证券任务保持 `success`，系统不重新请求该证券数据
-
-#### Scenario: 旧库升级后补算缺失因子
-- **WHEN** 旧库中某证券 `raw_daily` 成功但 `adjust_factors` 缺失或行数少于原始日线
-- **THEN** 升级后该证券日线任务重置为 `pending`，下一次全量回填只需一次请求即可补齐因子
-
-#### Scenario: 旧任务行被清理
-- **WHEN** 升级后的同步服务启动
-- **THEN** `sync_state` 中不再存在 `qfq_daily / hfq_daily` 任务行，任务总数按每只证券一个日线任务统计
 
 ### Requirement: 质量异常记录但不阻断导入
 

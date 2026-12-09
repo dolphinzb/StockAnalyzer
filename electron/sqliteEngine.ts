@@ -31,8 +31,8 @@ export function setSqliteLogger(next: SqliteLogger | null): void {
   sqliteLogger = next ?? { debug: () => {} };
 }
 
-/** 查询结果（与 sql.js 的 QueryExecResult 结构一致，便于业务层按行下标取值） */
-export interface QueryExecResult {
+/** 查询结果（列名 + 行数组，便于业务层按行下标取值） */
+export interface SqlQueryResult {
   columns: string[];
   values: SqlValue[][];
 }
@@ -43,7 +43,7 @@ export interface QueryExecResult {
  */
 export interface DatabaseLike {
   /** 执行 SQL，返回结果集（无结果集时返回空数组） */
-  exec(sql: string, params?: unknown[]): QueryExecResult[];
+  exec(sql: string, params?: unknown[]): SqlQueryResult[];
   /** 执行写语句或多语句脚本 */
   run(sql: string, params?: unknown[]): void;
   /** 最近一次写语句影响的行数 */
@@ -98,7 +98,7 @@ export class SqliteDatabase implements DatabaseLike {
    * - 单条写语句：执行后返回空数组
    * - 多语句脚本：整体执行后返回空数组
    */
-  exec(sql: string, params: unknown[] = []): QueryExecResult[] {
+  exec(sql: string, params: unknown[] = []): SqlQueryResult[] {
     let statement: BetterSqlite3.Statement;
     try {
       statement = this.db.prepare(sql);

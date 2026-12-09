@@ -134,33 +134,13 @@ describe('配置加载与默认值合并', () => {
     expect(readStored().api).toEqual({ provider: 'tencent', url: getQuoteEndpoint('tencent') });
   });
 
-  it('旧 MA 配置迁移到 indicators.ma，坏值回落到默认值', () => {
-    const migrated = mergeWithDefaultConfig({
-      ma: { lines: [
-        { period: 12, color: '#ffffff', visible: true },
-        { period: 1, color: 'not-a-color', visible: 'yes' },
-        { period: 12, color: '#000000', visible: false },
-      ] },
-    });
-    expect(migrated.indicators.ma.lines).toEqual([{ period: 12, color: '#ffffff', visible: true }]);
-    expect(migrated.indicators.subPanes).toEqual(['macd']);
+  it('缺失 indicators 时使用默认 MA 配置', () => {
     expect(mergeWithDefaultConfig({}).indicators.ma.lines).toEqual([
       { period: 5, color: '#facc15', visible: true },
       { period: 10, color: '#f472b6', visible: true },
       { period: 20, color: '#38bdf8', visible: true },
       { period: 60, color: '#a78bfa', visible: true },
     ]);
-  });
-
-  it('indicators 与旧 ma 并存时以 indicators 为准', () => {
-    const merged = mergeWithDefaultConfig({
-      ma: { lines: [{ period: 5, color: '#ffffff', visible: true }] },
-      indicators: {
-        ...DEFAULT_INDICATORS_CONFIG,
-        ma: { lines: [{ period: 30, color: '#123456', visible: false }] },
-      },
-    });
-    expect(merged.indicators.ma.lines).toEqual([{ period: 30, color: '#123456', visible: false }]);
   });
 
   it('非法指标参数回落到默认值，副图超限被裁剪', () => {

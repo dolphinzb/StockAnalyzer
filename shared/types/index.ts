@@ -1054,9 +1054,7 @@ export type MarketDataKind =
   | 'active_codes'
   | 'delisted_codes'
   | 'calendar'
-  | 'raw_daily'
-  | 'qfq_daily'
-  | 'hfq_daily';
+  | 'raw_daily';
 
 /** 失败任务（页面失败任务表） */
 export interface MarketFailedTask {

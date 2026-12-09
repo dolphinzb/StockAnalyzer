@@ -41,14 +41,12 @@ import {
   listFailedTasks,
   listSecurities,
   listStalledRawDailyTasks,
-  listStocksWithIncompleteFactors,
   listTradingCalendar,
   markPendingDailyTasksSuccessExcept,
   markTaskRetry,
   markTaskSuccess,
   marketLevelTasks,
   nextScheduledRetryAt,
-  purgeLegacyDailyTasks,
   readDailyRaw,
   readLatestAdjustFactor,
   rebuildDerivedPeriods,
@@ -590,31 +588,6 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     | null = null;
 
   const nowSec = (): number => Math.floor(now() / 1000);
-
-  /**
-   * 升级到「一证券一日线任务」的幂等迁移
-   *
-   * - 删除按复权类型拆分的旧任务行（它们没有数据产物，因子已写入 `adjust_factors`）
-   * - 日线任务已成功但因子缺失/不完整的证券重置为 `pending`：下一次回填只需一次请求补算
-   * - 因子完整的证券保持 `success`，升级后不重复下载
-   */
-  const migrateToSingleDailyTask = (): void => {
-    try {
-      const purged = purgeLegacyDailyTasks(db);
-      if (purged > 0) {
-        log.info(`升级单任务口径：清理旧复权日线任务 ${purged} 个`);
-      }
-      const incomplete = listStocksWithIncompleteFactors(db);
-      if (incomplete.length > 0) {
-        resetTasksForStocks(db, incomplete, nowSec());
-        log.info(`升级单任务口径：${incomplete.length} 只证券因子不完整，日线任务已重置为待补算`);
-      }
-    } catch (error) {
-      log.warn(`任务口径迁移失败（不阻断同步）: ${describeSyncError(error)}`);
-    }
-  };
-
-  migrateToSingleDailyTask();
 
   /** meta 数值读取 */
   const readMetaNumber = (key: string, fallback?: number): number | undefined => {

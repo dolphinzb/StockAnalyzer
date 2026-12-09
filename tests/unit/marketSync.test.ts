@@ -1827,6 +1827,77 @@ describe('真实待补任务明细', () => {
   });
 });
 
+describe('停牌刷新后回退误置 pending', () => {
+  const openEvent: SuspensionEventRow = {
+    stockCode: '600519',
+    suspendDate: '2026-11-10',
+    expectedResumeDate: null,
+    actualResumeDate: null,
+    reason: '测试停牌',
+    source: 'test',
+    sourceUpdatedAt: null,
+    fetchedAt: 1,
+    updatedAt: 1,
+  };
+
+  function seedMisplacedPending(): void {
+    seedIncrementalDb({ '600519': '2026-11-09', '000001': '2026-11-24' });
+    setTasksPending(
+      db,
+      [buildTaskKey('600519', 'raw_daily'), buildTaskKey('000001', 'raw_daily')],
+      1
+    );
+  }
+
+  function createServiceWithSuspension(suspension: MarketSuspensionService): void {
+    service = createMarketSyncService({ db, sdk: makeSdk().sdk, fetchText, now, sleep, suspension });
+  }
+
+  it('刷新成功后只回退停牌覆盖的 pending 且保留断点', async () => {
+    seedMisplacedPending();
+    createServiceWithSuspension(suspensionOf([openEvent], 'ok'));
+
+    const result = await service!.refreshSuspensions();
+
+    expect(result.success).toBe(true);
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))).toMatchObject({
+      status: 'success',
+      lastSuccessDate: '2026-11-09',
+    });
+    expect(getTask(db, buildTaskKey('000001', 'raw_daily'))?.status).toBe('pending');
+  });
+
+  it('刷新失败时不回退', async () => {
+    seedMisplacedPending();
+    const suspension = suspensionOf([openEvent], 'ok');
+    vi.mocked(suspension.refresh).mockResolvedValueOnce({ success: false, error: '刷新失败' });
+    createServiceWithSuspension(suspension);
+
+    await service!.refreshSuspensions();
+
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.status).toBe('pending');
+  });
+
+  it('刷新后数据非 ok 时不回退', async () => {
+    seedMisplacedPending();
+    createServiceWithSuspension(suspensionOf([openEvent], 'stale'));
+
+    await service!.refreshSuspensions();
+
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.status).toBe('pending');
+  });
+
+  it('同步运行中跳过回退', async () => {
+    seedMisplacedPending();
+    setMarketMeta({ sync_control_state: 'running' }, db);
+    createServiceWithSuspension(suspensionOf([openEvent], 'ok'));
+
+    await service!.refreshSuspensions();
+
+    expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.status).toBe('pending');
+  });
+});
+
 describe('刷新证券池', () => {
   function seedCompletedDb(): void {
     seedIncrementalDb({ '600519': '2026-11-24', '000001': '2026-11-24' });

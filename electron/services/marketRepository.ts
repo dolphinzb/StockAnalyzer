@@ -1557,6 +1557,43 @@ export function markPendingDailyTasksSuccessExcept(
   return modified;
 }
 
+/**
+ * 把停牌数据刷新后确认属于停牌覆盖的 pending 日线任务恢复为 success。
+ *
+ * 只回退已有断点的任务，只修改 status 与 updated_at：
+ * - 不推进 last_success_date，复牌后仍可重新分类为真实缺口
+ * - 不清理重试信息，不影响其它 pending 任务
+ */
+export function revertSuspensionCoveredPendingTasks(
+  db: MarketDatabase,
+  coveredTaskKeys: readonly string[],
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  const covered = new Set(coveredTaskKeys);
+  const taskKeys = listDailyTasks(db)
+    .filter(task => task.status === 'pending' && task.lastSuccessDate !== null)
+    .map(task => (task.stockCode === null ? null : buildTaskKey(task.stockCode, task.dataKind)))
+    .filter((taskKey): taskKey is string => taskKey !== null && covered.has(taskKey));
+
+  if (taskKeys.length === 0) {
+    return 0;
+  }
+
+  let modified = 0;
+  transactionMarket(() => {
+    for (const taskKey of taskKeys) {
+      modified += executeMarket(
+        `UPDATE sync_state
+         SET status = 'success', updated_at = ?
+         WHERE task_key = ? AND status = 'pending'`,
+        [now, taskKey],
+        db
+      );
+    }
+  }, db);
+  return modified;
+}
+
 /** 增量补跑汇总（只统计在市证券的日线任务） */
 export interface MarketIncrementalSummary {
   /** 在市证券的日线任务总数（应为 在市政券数 × 1） */

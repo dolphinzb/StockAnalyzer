@@ -142,6 +142,7 @@ describe('无入参的行情库同步通道', () => {
   it.each([
     ['market:sync:pending-tasks', SCHEMAS.marketSyncPendingTasks],
     ['market:sync:refresh-universe', SCHEMAS.marketSyncRefreshUniverse],
+    ['market:securities:refresh', SCHEMAS.marketSecuritiesRefresh],
     ['market:suspension:status', SCHEMAS.marketSuspensionStatus],
     ['market:suspension:refresh', SCHEMAS.marketSuspensionRefresh],
   ] as const)('%s 通过校验并进入业务逻辑', (channel, schema) => {

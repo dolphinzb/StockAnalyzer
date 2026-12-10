@@ -465,6 +465,8 @@ export const SCHEMAS = {
   marketSyncRefreshUniverse: [],
   marketSyncIncremental: [],
   marketSyncRetryFailed: [],
+  // 直连更新证券名录与行业：无入参命令
+  marketSecuritiesRefresh: [],
   marketSuspensionStatus: [],
   marketSuspensionRefresh: [],
   // 证券名录查询：keyword 允许空白串（由 repository trim 后决定是否过滤）

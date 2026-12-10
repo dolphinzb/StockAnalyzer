@@ -50,6 +50,7 @@ import {
   cancelIndustrySync,
   getIndustrySyncSnapshot,
   isIndustrySyncRunning,
+  refreshIndustriesDirect,
   syncIndustries,
 } from './services/industryService';
 import type { MarketHttpFetch } from './services/marketUniverseService';
@@ -1171,6 +1172,33 @@ function getIndustryFetchText(): MarketHttpFetch {
   }
   return industryFetchText;
 }
+
+/** 直连名录与行业更新是否正在进行（进程内保护，防止重复点击并发写） */
+let securitiesRefreshing = false;
+
+/** 直连更新证券名录与缺失行业：不创建任务、不写任何同步状态表 */
+handleValidated('market:securities:refresh', SCHEMAS.marketSecuritiesRefresh, async () => {
+  if (securitiesRefreshing) {
+    return { success: false, error: '股票列表更新正在进行中，请等待完成后再试' };
+  }
+  securitiesRefreshing = true;
+  try {
+    const result = await getMarketSyncService().refreshSecuritiesDirect();
+    if (!result.success) {
+      return result;
+    }
+    const industryUpdated = await refreshIndustriesDirect(getMarketDb(), {
+      fetchText: getIndustryFetchText(),
+    });
+    return { ...result, industryUpdated };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log.error('IPC market:securities:refresh error:', message);
+    return { success: false, error: message };
+  } finally {
+    securitiesRefreshing = false;
+  }
+});
 
 /**
  * 证券池刷新完成后补齐行业

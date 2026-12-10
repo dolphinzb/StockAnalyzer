@@ -1173,6 +1173,18 @@ export interface MarketSyncControlResult {
   error?: string;
 }
 
+/** 直连更新证券名录与行业的结果 */
+export interface SecuritiesRefreshResult {
+  success: boolean;
+  /** 名录总数 */
+  total?: number;
+  /** 在市数量 */
+  active?: number;
+  /** 本次写入行业条的个股数 */
+  industryUpdated?: number;
+  error?: string;
+}
+
 /** 证券名录交易所筛选：ALL 表示不限 */
 export type SecuritiesExchangeFilter = 'ALL' | 'SH' | 'SZ' | 'BJ';
 
@@ -1255,6 +1267,8 @@ export interface MarketDataAPI {
   refreshUniverse(): Promise<MarketSyncControlResult>;
   runIncremental(): Promise<MarketSyncControlResult>;
   retryFailed(): Promise<MarketSyncControlResult>;
+  /** 直连抓取名录与缺失行业并写入本地库，不经过任务调度 */
+  refreshSecurities(): Promise<SecuritiesRefreshResult>;
   getSuspensionStatus(): Promise<MarketSuspensionStatus>;
   refreshSuspensions(): Promise<MarketSyncControlResult>;
   listSecurities(query?: SecuritiesDirectoryQuery): Promise<SecuritiesDirectoryPage>;

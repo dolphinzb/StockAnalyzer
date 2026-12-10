@@ -6,6 +6,8 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import StockEditor from '../components/StockEditor.vue';
 import { useNavigation } from '../composables/useNavigation';
+import { useToast } from '../composables/useToast';
+import { useSecuritiesUpdate } from '../composables/useSecuritiesUpdate';
 import { useWatchlistStore } from '../stores/watchlist';
 import type { AddStockInput } from '../types';
 import type {
@@ -27,6 +29,7 @@ declare global {
 }
 
 const { navigate, navigateToMarketKline } = useNavigation();
+const { showToast } = useToast();
 const watchlistStore = useWatchlistStore();
 
 const keywordInput = ref('');
@@ -135,6 +138,12 @@ async function loadPage(): Promise<void> {
     }
   }
 }
+
+const { updating, update: updateSecurities } = useSecuritiesUpdate({
+  getApi: () => window.marketDataAPI,
+  showToast,
+  reload: () => loadPage(),
+});
 
 function onKeywordInput(event: Event): void {
   const value = (event.target as HTMLInputElement).value;
@@ -245,8 +254,8 @@ onUnmounted(() => {
       </div>
       <div class="header-actions">
         <span v-if="hasLoaded && !error" class="result-count">共 {{ total }} 只证券</span>
-        <button class="btn btn-secondary" :disabled="loading" @click="loadPage">
-          {{ loading ? '刷新中…' : '刷新' }}
+        <button class="btn btn-primary" :disabled="loading || updating" @click="updateSecurities">
+          {{ updating ? '更新中…' : '更新股票列表' }}
         </button>
       </div>
     </header>

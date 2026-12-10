@@ -2161,6 +2161,53 @@ export function getIndustryCoverage(
   };
 }
 
+/**
+ * 列出直连补齐目标：只取本地行业仍为空的个股。
+ * 不读任何状态表，失败标的因行业为空会在下次调用时自然重试。
+ */
+export function listStocksMissingIndustry(
+  db: MarketDatabase
+): Array<{ code: string; exchange: MarketExchange }> {
+  const rows = queryMarketRows(
+    `SELECT code, exchange FROM securities
+     WHERE type = 'STOCK' AND industry IS NULL
+     ORDER BY code`,
+    [],
+    db
+  );
+  return rows.map(row => ({
+    code: String(row[0]),
+    exchange: String(row[1]) as MarketExchange,
+  }));
+}
+
+/**
+ * 只写证券行业列（单事务），不写任何行业同步状态表。
+ */
+export function saveIndustryValuesOnly(
+  db: MarketDatabase,
+  items: readonly IndustryWriteItem[],
+  now: number = Math.floor(Date.now() / 1000)
+): number {
+  if (items.length === 0) {
+    return 0;
+  }
+  let written = 0;
+  transactionMarket(() => {
+    for (const item of items) {
+      executeMarket(
+        `UPDATE securities
+         SET industry = ?, industry_source = ?, industry_synced_at = ?, updated_at = ?
+         WHERE code = ?`,
+        [item.industry, item.source, item.syncedAt, now, item.code],
+        db
+      );
+      written += 1;
+    }
+  }, db);
+  return written;
+}
+
 /** 读取单只证券的行业与同步状态（供分析侧读取） */
 export function getSecurityIndustry(
   db: MarketDatabase,

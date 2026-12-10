@@ -324,6 +324,7 @@ export const IPC_CHANNELS = {
   CONFIG_SET: 'config:set',
   CONFIG_LOADED: 'config:loaded',
   INDEX_UPDATE: 'index:update',
+  SECURITIES_REFRESH_PROGRESS: 'market:securities:refresh:progress',
 } as const;
 
 /**
@@ -1173,6 +1174,76 @@ export interface MarketSyncControlResult {
   error?: string;
 }
 
+/** 直连更新证券名录与行业的结果 */
+export interface SecuritiesRefreshResult {
+  success: boolean;
+  /** 名录总数 */
+  total?: number;
+  /** 在市数量 */
+  active?: number;
+  /** 本次写入行业条的个股数 */
+  industryUpdated?: number;
+  error?: string;
+}
+
+/** 直连更新进度阶段 */
+export type SecuritiesRefreshStage = 'universe' | 'industry' | 'done';
+
+/** 单个步骤的状态 */
+export type SecuritiesRefreshStepStatus = 'pending' | 'running' | 'done' | 'failed';
+
+/** 步骤进度快照 */
+export interface SecuritiesRefreshStep {
+  id: string;
+  label: string;
+  status: SecuritiesRefreshStepStatus;
+  /** 本条步骤处理的证券数量（抓取来源或行业写入数） */
+  count?: number;
+  durationMs?: number;
+  error?: string;
+  /** 步骤开始时间（epoch ms），用于前端计算进行中耗时 */
+  startedAt?: number;
+}
+
+/** 主进程上报的单步更新 */
+export type SecuritiesRefreshStepUpdate = Pick<
+  SecuritiesRefreshStep,
+  'id' | 'status' | 'count' | 'durationMs' | 'error' | 'startedAt'
+>;
+
+/** 固定步骤顺序与标签（主进程与渲染进程共用） */
+export const SECURITIES_REFRESH_STEPS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'sse_active', label: '上交所名录' },
+  { id: 'szse_active', label: '深交所名录' },
+  { id: 'bse_active', label: '北交所名录' },
+  { id: 'sse_fund', label: '上交所基金名录' },
+  { id: 'szse_fund', label: '深交所基金名录' },
+  { id: 'sdk_codes', label: 'SDK 代码列表' },
+  { id: 'sse_delist', label: '上交所退市清单' },
+  { id: 'szse_delist', label: '深交所退市清单' },
+  { id: 'bse_delist', label: '北交所退市兜底' },
+  { id: 'merge', label: '写入证券名录' },
+  { id: 'industry', label: '补齐行业' },
+];
+
+/** 直连更新进度事件负载（只读推送，不写库、不参与任务调度） */
+export interface SecuritiesRefreshProgress {
+  stage: SecuritiesRefreshStage;
+  /** 完整步骤快照；每次推送整体替换 */
+  steps?: SecuritiesRefreshStep[];
+  /** industry 阶段：已处理个股数 */
+  processed?: number;
+  /** industry 阶段：待处理总数；done 阶段：名录总数 */
+  total?: number;
+  /** done 阶段：是否成功 */
+  success?: boolean;
+  error?: string;
+  /** done 阶段：在市数量 */
+  active?: number;
+  /** done 阶段：写入行业数量 */
+  industryUpdated?: number;
+}
+
 /** 证券名录交易所筛选：ALL 表示不限 */
 export type SecuritiesExchangeFilter = 'ALL' | 'SH' | 'SZ' | 'BJ';
 
@@ -1255,6 +1326,10 @@ export interface MarketDataAPI {
   refreshUniverse(): Promise<MarketSyncControlResult>;
   runIncremental(): Promise<MarketSyncControlResult>;
   retryFailed(): Promise<MarketSyncControlResult>;
+  /** 直连抓取名录与缺失行业并写入本地库，不经过任务调度 */
+  refreshSecurities(): Promise<SecuritiesRefreshResult>;
+  /** 订阅直连更新的只读进度事件，返回取消订阅函数 */
+  onRefreshProgress(callback: (progress: SecuritiesRefreshProgress) => void): () => void;
   getSuspensionStatus(): Promise<MarketSuspensionStatus>;
   refreshSuspensions(): Promise<MarketSyncControlResult>;
   listSecurities(query?: SecuritiesDirectoryQuery): Promise<SecuritiesDirectoryPage>;

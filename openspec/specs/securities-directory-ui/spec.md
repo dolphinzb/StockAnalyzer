@@ -2,14 +2,12 @@
 
 **Capability**: securities-directory-ui  
 **Status**: Active  
-**Last Updated**: 2026-12-03
+**Last Updated**: 2026-12-10
 
 ## Purpose
 
 本规格定义「股票列表」页面（`SecuritiesDirectoryView.vue`）的入口位置、名录字段展示、搜索与筛选交互、分页、三种差异化空态、从名录加入自选与跳转 K 线查看的路径，以及该页面不发起实时行情请求的边界。页面只使用本地 `securities` 名录，不触发行情库同步。
-
 ## Requirements
-
 ### Requirement: 系统提供独立的股票列表页面入口
 
 系统 SHALL 在侧边栏提供「股票列表」入口，使用 `ViewId = 'securities-directory'` 与独立页面组件 `SecuritiesDirectoryView.vue`，菜单项位置 MUST 位于「行情库」之前（当前顺序即「形态检测」之后、「行情库」之前）。页面 MUST NOT 依附于「行情库」页作为其子标签。
@@ -152,3 +150,76 @@
 #### Scenario: 新增列不影响既有交互
 - **WHEN** 用户切换筛选条件或翻页
 - **THEN** 行为与新增列之前一致
+
+### Requirement: 页面提供更新股票列表操作
+系统 SHALL 在股票列表页头部提供「更新股票列表」按钮，MUST NOT 保留仅重新查询本地库的「刷新」按钮。点击后 MUST 调用 `market:securities:refresh` 一次，等待其完成证券名录与缺失行业的直接更新，然后 MUST 重新查询并刷新表格一次。该操作 MUST NOT 调用 `market:sync:refresh-universe`、`market:sync:start`、`market:sync:incremental`、`market:industry:sync` 或任何同步状态查询通道。页面打开、筛选与翻页 MUST NOT 自动触发该操作。
+
+#### Scenario: 点击更新股票列表
+- **WHEN** 用户点击「更新股票列表」
+- **THEN** 系统调用一次 `market:securities:refresh`，不调用行情库任务调度或行业状态通道
+
+#### Scenario: 更新期间重复点击
+- **WHEN** 更新尚未结束
+- **THEN** 按钮处于禁用状态并显示更新中，页面不再发起第二次请求
+
+#### Scenario: 更新完成后刷新一次
+- **WHEN** `market:securities:refresh` 返回成功
+- **THEN** 页面重新查询本地名录，表格中的名称、上市/退市状态与行业列显示更新后的数据，不再进行额外轮询
+
+#### Scenario: 更新失败
+- **WHEN** `market:securities:refresh` 返回失败或抛出异常
+- **THEN** 页面展示可读错误提示，原有查询结果保持不变
+
+#### Scenario: 仅打开页面或操作筛选
+- **WHEN** 用户打开股票列表页、输入关键字、切换筛选或翻页
+- **THEN** 系统只查询本地名录，不调用 `market:securities:refresh` 或任何同步通道
+
+### Requirement: 更新股票列表时显示不可关闭的进度弹出层
+页面 SHALL 在点击「更新股票列表」后显示进度弹出层。更新进行中弹出层 MUST NOT 提供关闭按钮，MUST NOT 因点击遮罩或 ESC 关闭；遮层 MUST NOT 拦截侧边栏导航，用户 SHALL 能切换到其它页面。弹出层 SHALL 显示当前阶段、行业阶段的已处理数与总数、进度条与已用时间。
+
+#### Scenario: 更新进行中
+- **WHEN** 用户点击「更新股票列表」且更新尚未结束
+- **THEN** 页面显示不可关闭的进度弹出层，侧边栏仍可点击
+
+#### Scenario: 尝试关闭更新中的弹出层
+- **WHEN** 用户在更新中点击遮罩或按 ESC
+- **THEN** 弹出层保持显示，更新不被取消
+
+#### Scenario: 切换到其它页面
+- **WHEN** 用户在更新中点击侧边栏切换到自选股页面
+- **THEN** 当前页面卸载，弹出层不显示，更新继续进行
+
+### Requirement: 更新完成后保留结果弹出层
+更新完成后弹出层 MUST NOT 自动关闭，SHALL 切换为结果态展示名录总数、行业更新数量与错误信息，并显示「关闭」按钮。用户点击关闭后弹出层消失；此前页面按钮保持禁用直到更新结束，结束后恢复为「更新股票列表」。
+
+#### Scenario: 更新成功结束
+- **WHEN** 直连更新成功完成
+- **THEN** 弹出层显示成功结果与「关闭」按钮，不自动关闭，页头按钮恢复可用
+
+#### Scenario: 更新失败结束
+- **WHEN** 直连更新返回失败
+- **THEN** 弹出层显示错误文案与「关闭」按钮，不自动关闭
+
+#### Scenario: 用户手动关闭
+- **WHEN** 用户在结果态点击「关闭」
+- **THEN** 弹出层消失，后续进入页面不再自动弹出本次结果
+
+### Requirement: 弹出层以步骤清单展示进度
+进度弹出层 SHALL 按固定顺序渲染步骤清单，每步显示状态（等待中 / 进行中 / 已完成 / 失败）、标签，以及条数或耗时；顶部 SHALL 显示已完成步骤数与总步骤数、行业处理进度与总用时。当前进行中的步骤 MUST 高亮并显示已运行时间；失败的步骤 MUST 标红并显示错误原因。行业步骤 SHALL 额外显示进度条与 `processed / total`。
+
+#### Scenario: 运行中查看步骤
+- **WHEN** 名录来源抓取进行中
+- **THEN** 已完成的来源显示条数与耗时，当前来源高亮并显示已运行秒数，后续来源显示等待中
+
+#### Scenario: 单步失败
+- **WHEN** 某个来源抓取失败
+- **THEN** 该行标红并显示错误，后续步骤继续更新，顶部步骤计数不把失败步骤算作完成
+
+#### Scenario: 行业进度
+- **WHEN** 进入行业补齐步骤
+- **THEN** 该行显示 `processed / total` 与进度条；没有待补标的时显示已完成且数量为 0
+
+#### Scenario: 完成后保留清单
+- **WHEN** 更新完成
+- **THEN** 弹出层仍显示完整步骤清单与最终结果，不自动关闭
+

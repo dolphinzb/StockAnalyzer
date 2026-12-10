@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   app: {
@@ -16,11 +16,57 @@ vi.mock('electron-log', () => ({
 }));
 
 import {
+  executeMarket,
+  openMarketDatabase,
+  queryMarketRows,
+  type MarketDatabase,
+} from '../../electron/marketDatabase';
+import {
   fetchSecurityIndustry,
   normalizeIndustry,
   pickF10IndustryField,
+  refreshIndustriesDirect,
   toF10Code,
 } from '../../electron/services/industryService';
+import {
+  getSecurityIndustry,
+  saveSecurities,
+  type MarketSecurityInput,
+} from '../../electron/services/marketRepository';
+
+let db: MarketDatabase;
+
+function security(code: string, name: string): MarketSecurityInput {
+  return {
+    code,
+    exchange: code.startsWith('6') ? 'SH' : 'SZ',
+    name,
+    listDate: '2000-01-01',
+    delistDate: null,
+    isActive: true,
+    codeSource: 'sdk_active',
+    fetchedAt: 1,
+  };
+}
+
+beforeEach(() => {
+  db = openMarketDatabase(':memory:', true);
+  saveSecurities(db, [
+    security('600519', '贵州茅台'),
+    security('000001', '平安银行'),
+    security('600000', '浦发银行'),
+    security('510050', '50ETF'),
+  ]);
+  executeMarket(
+    `UPDATE securities SET industry = ?, industry_source = ?, industry_synced_at = ? WHERE code = ?`,
+    ['已有行业', 'eastmoney-f10', 1, '600000'],
+    db
+  );
+});
+
+afterEach(() => {
+  db.close();
+});
 
 describe('行业值规范化', () => {
   it('保留有效行业原文（F10 返回三级全路径）', () => {
@@ -116,5 +162,40 @@ describe('拉取单只标的行业', () => {
     expect(request.url).toContain('code=sz000001');
     expect(request.headers.Referer).toContain('sz000001');
     expect(request.headers['User-Agent']).toBeTruthy();
+  });
+});
+
+describe('直连补齐缺失行业', () => {
+  it('只请求行业为空的个股，确认无行业不写状态且不中断', async () => {
+    const fetchText = vi.fn(async (request: { url: string }) => {
+      if (request.url.includes('sh600519')) {
+        return JSON.stringify({ jbzl: [{ EM2016: '食品饮料-饮料-白酒' }] });
+      }
+      if (request.url.includes('sz000001')) {
+        return JSON.stringify({ jbzl: [{ EM2016: '' }] });
+      }
+      throw new Error(`非预期请求：${request.url}`);
+    });
+
+    const onProgress = vi.fn();
+    const written = await refreshIndustriesDirect(db, { fetchText }, {
+      limiter: { sleep: async () => {}, random: () => 0 },
+      onProgress,
+    });
+
+    expect(written).toBe(1);
+    expect(onProgress.mock.calls).toEqual([
+      [0, 2],
+      [1, 2],
+      [2, 2],
+    ]);
+    expect(getSecurityIndustry(db, '600519')).toMatchObject({
+      industry: '食品饮料-饮料-白酒',
+      source: 'eastmoney-f10',
+    });
+    expect(getSecurityIndustry(db, '000001')?.industry).toBeNull();
+    expect(getSecurityIndustry(db, '600000')?.industry).toBe('已有行业');
+    expect(fetchText.mock.calls.some(([request]) => request.url.includes('510050'))).toBe(false);
+    expect(queryMarketRows('SELECT COUNT(*) FROM security_industry_sync_state', [], db)[0][0]).toBe(0);
   });
 });

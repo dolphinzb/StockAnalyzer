@@ -28,6 +28,7 @@ import {
 import { BSE_DELISTED_FALLBACK, MANUAL_SECURITIES } from './marketManualOverrides';
 import { toSdkCode, type MarketSdkLike } from './marketSdkClient';
 import { isFund } from '../../shared/utils/securities';
+import type { SecuritiesRefreshStepUpdate } from '../../shared/types';
 
 /** HTTP 请求描述 */
 export interface MarketHttpRequest {
@@ -45,6 +46,8 @@ export interface UniverseDeps {
   fetchText: MarketHttpFetch;
   sdk: MarketSdkLike;
   now?: () => number;
+  /** 单步进度上报（可选；不传时保持原行为） */
+  onStep?: (step: SecuritiesRefreshStepUpdate) => void;
 }
 
 /** 解析后的证券记录（尚未带 code_source / fetched_at） */
@@ -782,31 +785,54 @@ export async function syncSecuritiesUniverse(
 
   /** 单个来源失败不阻断其它来源，但全部失败时任务必须失败 */
   const collect = async (
+    id: string,
     label: string,
     loader: () => Promise<ParsedSecurity[]>,
     codeSource: MarketCodeSource
   ): Promise<void> => {
+    const startedAt = Date.now();
+    deps.onStep?.({ id, status: 'running', startedAt });
     try {
       const rows = await loader();
       if (rows.length === 0) {
         failures.push(`${label}: 空结果`);
+        deps.onStep?.({
+          id,
+          status: 'failed',
+          error: `${label}: 空结果`,
+          durationMs: Date.now() - startedAt,
+        });
         return;
       }
       batches.push(toBatch(rows, codeSource));
+      deps.onStep?.({
+        id,
+        status: 'done',
+        count: rows.length,
+        durationMs: Date.now() - startedAt,
+      });
       log.info(`证券池来源 ${label}: ${rows.length} 条`);
     } catch (error) {
-      failures.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+      const message = error instanceof Error ? error.message : String(error);
+      failures.push(`${label}: ${message}`);
+      deps.onStep?.({
+        id,
+        status: 'failed',
+        error: message,
+        durationMs: Date.now() - startedAt,
+      });
       log.warn(`证券池来源 ${label} 失败: ${String(error)}`);
     }
   };
 
   if (scope !== 'delisted') {
-    await collect('上交所在市名录', () => fetchSseSecurities(deps, false), 'sse_name');
-    await collect('深交所在市名录', () => fetchSzseSecurities(deps, false), 'szse_name');
-    await collect('北交所在市名录', () => fetchBseSecurities(deps, false), 'bse_name');
-    await collect('上交所基金名录', () => fetchSseFundSecurities(deps), 'sse_name');
-    await collect('深交所基金名录', () => fetchSzseFundSecurities(deps), 'szse_name');
+    await collect('sse_active', '上交所在市名录', () => fetchSseSecurities(deps, false), 'sse_name');
+    await collect('szse_active', '深交所在市名录', () => fetchSzseSecurities(deps, false), 'szse_name');
+    await collect('bse_active', '北交所在市名录', () => fetchBseSecurities(deps, false), 'bse_name');
+    await collect('sse_fund', '上交所基金名录', () => fetchSseFundSecurities(deps), 'sse_name');
+    await collect('szse_fund', '深交所基金名录', () => fetchSzseFundSecurities(deps), 'szse_name');
     await collect(
+      'sdk_codes',
       'stock-sdk 代码列表',
       async () => parseSdkCodes(await deps.sdk.getAShareCodeList({ simple: true })),
       'sdk_active'
@@ -814,9 +840,9 @@ export async function syncSecuritiesUniverse(
   }
 
   if (scope !== 'active') {
-    await collect('上交所退市清单', () => fetchSseSecurities(deps, true), 'sse_delist');
-    await collect('深交所退市清单', () => fetchSzseSecurities(deps, true), 'szse_delist');
-    await collect('北交所退市静态兜底', () => fetchBseSecurities(deps, true), 'manual');
+    await collect('sse_delist', '上交所退市清单', () => fetchSseSecurities(deps, true), 'sse_delist');
+    await collect('szse_delist', '深交所退市清单', () => fetchSzseSecurities(deps, true), 'szse_delist');
+    await collect('bse_delist', '北交所退市静态兜底', () => fetchBseSecurities(deps, true), 'manual');
   }
 
   if (MANUAL_SECURITIES.length > 0) {
@@ -837,14 +863,30 @@ export async function syncSecuritiesUniverse(
   }
 
   const hasAnySource = batches.some(batch => batch.rows.length > 0);
+  const mergeStartedAt = Date.now();
+  deps.onStep?.({ id: 'merge', status: 'running', startedAt: mergeStartedAt });
   if (!hasAnySource) {
     if (scope === 'delisted') {
       // 退市清单本身可能为空（当前无退市证券），北交所只有静态兜底：
       // 空结果不视为失败，避免拖垮整个全量回填
       log.info(`退市清单来源均无数据，跳过本次合并: ${failures.join('; ')}`);
-      return { total: countSecurities(db), active: countSecurities(db, true) };
+      const total = countSecurities(db);
+      deps.onStep?.({
+        id: 'merge',
+        status: 'done',
+        count: total,
+        durationMs: Date.now() - mergeStartedAt,
+      });
+      return { total, active: countSecurities(db, true) };
     }
-    throw new Error(`证券池同步失败，全部来源不可用: ${failures.join('; ')}`);
+    const message = `证券池同步失败，全部来源不可用: ${failures.join('; ')}`;
+    deps.onStep?.({
+      id: 'merge',
+      status: 'failed',
+      error: message,
+      durationMs: Date.now() - mergeStartedAt,
+    });
+    throw new Error(message);
   }
 
   const existing = new Map<string, MarketSecurityRow>(
@@ -898,6 +940,12 @@ export async function syncSecuritiesUniverse(
 
   const total = countSecurities(db);
   const active = countSecurities(db, true);
+  deps.onStep?.({
+    id: 'merge',
+    status: 'done',
+    count: total,
+    durationMs: Date.now() - mergeStartedAt,
+  });
   log.info(`证券池同步完成: 共 ${total} 只，在市 ${active} 只`);
   return { total, active };
 }

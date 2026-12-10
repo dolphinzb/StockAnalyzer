@@ -18,9 +18,11 @@ import type { MarketDatabase } from '../marketDatabase';
 import {
   getIndustryCoverage,
   listPendingIndustryCodes,
+  listStocksMissingIndustry,
   markIndustryState,
   resetInterruptedIndustryStates,
   saveIndustryBatch,
+  saveIndustryValuesOnly,
   type IndustryCoverageRow,
   type IndustryPendingCode,
   type IndustrySyncMode,
@@ -367,6 +369,67 @@ export async function syncIndustries(
     runtime.startedAt = null;
     runtime.cancelRequested = false;
   }
+}
+
+/**
+ * 直连补齐缺失行业（无状态）
+ *
+ * 只按 `securities.industry IS NULL` 选目标，逐只下载并直接写回行业列；
+ * 不读写 security_industry_sync_state，不做断点、重试队列或状态查询。
+ * 失败标的仅记日志，因行业仍为空会在下次调用时自然重试。
+ */
+export async function refreshIndustriesDirect(
+  db: MarketDatabase,
+  deps: { fetchText: MarketHttpFetch },
+  options: {
+    limiter?: { random?: () => number; sleep?: (ms: number) => Promise<void> };
+    onProgress?: (processed: number, total: number) => void;
+  } = {}
+): Promise<number> {
+  const targets = listStocksMissingIndustry(db);
+  if (targets.length === 0) {
+    options.onProgress?.(0, 0);
+    return 0;
+  }
+  options.onProgress?.(0, targets.length);
+
+  const limiter = createJitteredRateLimiter({
+    minIntervalMs: INDUSTRY_REQUEST_MIN_INTERVAL_MS,
+    maxIntervalMs: INDUSTRY_REQUEST_MAX_INTERVAL_MS,
+    random: options.limiter?.random,
+    sleep: options.limiter?.sleep,
+  });
+  let buffer: IndustryWriteItem[] = [];
+  let written = 0;
+  let processed = 0;
+
+  for (const item of targets) {
+    try {
+      const outcome: IndustryFetchOutcome = await fetchWithRetry(deps, item.code, item.exchange, limiter);
+      if (outcome.status === 'success') {
+        const now = Math.floor(Date.now() / 1000);
+        buffer.push({ code: item.code, industry: outcome.industry, source: INDUSTRY_SOURCE, syncedAt: now });
+        if (buffer.length >= BATCH_SIZE) {
+          written += saveIndustryValuesOnly(db, buffer, now);
+          buffer = [];
+        }
+      } else {
+        log.debug(`直连行业补齐跳过 ${item.code}: ${outcome.reason}`);
+      }
+    } catch (error) {
+      log.warn(
+        `直连行业补齐失败 ${item.code}: ${error instanceof Error ? error.message : String(error)}`
+      );
+    } finally {
+      processed += 1;
+      options.onProgress?.(processed, targets.length);
+    }
+  }
+  if (buffer.length > 0) {
+    written += saveIndustryValuesOnly(db, buffer, Math.floor(Date.now() / 1000));
+  }
+  log.info(`直连行业补齐完成: 写入 ${written} / ${targets.length} 只`);
+  return written;
 }
 
 /** 读取行业同步状态与覆盖率 */

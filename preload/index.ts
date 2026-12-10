@@ -1,5 +1,7 @@
+// 注意：窗口以 sandbox: true 运行，preload 只能 require('electron')。
+// 这里只能使用 import type；禁止从本地模块导入运行时值（会导致整个 preload 加载失败）。
 import { contextBridge, ipcRenderer } from 'electron';
-import type { AddTradeResult, AnalysisAPI, CalculateOpenInput, CalculatePositionInput, ConfigAPI, CreateStrategyInput, FundManagementAPI, GridAPI, GridStrategyAPI, IndexData, KlineAPI, KlinePeriod, IndustryAPI, MarketDataAPI, MarketKlineQuery, OpenResult, PatternSimilarityProgress, PositionResult, PriceUpdate, TransferRecordInput, TransferRecordUpdate, UpdateStrategyInput, WindowAPI } from '../shared/types';
+import type { AddTradeResult, AnalysisAPI, CalculateOpenInput, CalculatePositionInput, ConfigAPI, CreateStrategyInput, FundManagementAPI, GridAPI, GridStrategyAPI, IndexData, KlineAPI, KlinePeriod, IndustryAPI, MarketDataAPI, MarketKlineQuery, OpenResult, PatternSimilarityProgress, PositionResult, PriceUpdate, SecuritiesRefreshProgress, TransferRecordInput, TransferRecordUpdate, UpdateStrategyInput, WindowAPI } from '../shared/types';
 
 // LogAPI 本地定义
 interface LogReadResult {
@@ -311,6 +313,13 @@ const marketDataAPI: MarketDataAPI = {
   refreshUniverse: () => ipcRenderer.invoke('market:sync:refresh-universe'),
   runIncremental: () => ipcRenderer.invoke('market:sync:incremental'),
   retryFailed: () => ipcRenderer.invoke('market:sync:retry-failed'),
+  refreshSecurities: () => ipcRenderer.invoke('market:securities:refresh'),
+  onRefreshProgress: (callback: (progress: SecuritiesRefreshProgress) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: SecuritiesRefreshProgress) =>
+      callback(progress);
+    ipcRenderer.on('market:securities:refresh:progress', handler);
+    return () => ipcRenderer.removeListener('market:securities:refresh:progress', handler);
+  },
   getSuspensionStatus: () => ipcRenderer.invoke('market:suspension:status'),
   refreshSuspensions: () => ipcRenderer.invoke('market:suspension:refresh'),
   listSecurities: (query = {}) => ipcRenderer.invoke('market:securities:list', query),

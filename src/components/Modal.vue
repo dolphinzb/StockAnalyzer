@@ -1,11 +1,16 @@
 <template>
   <Teleport to="body">
     <Transition name="modal">
-      <div v-if="modelValue" class="modal-overlay" @click="handleOverlayClick">
+      <div
+        v-if="modelValue"
+        class="modal-overlay"
+        :class="{ 'modal-overlay-navigation': allowNavigation }"
+        @click="handleOverlayClick"
+      >
         <div class="modal-container" :style="{ width, maxWidth }" @click.stop>
           <div class="modal-header">
             <h3>{{ title }}</h3>
-            <button class="modal-close" @click="close" aria-label="关闭">
+            <button v-if="closable" class="modal-close" @click="close" aria-label="关闭">
               <AppIcon name="close" :size="20" />
             </button>
           </div>
@@ -28,6 +33,10 @@ interface Props {
   modelValue: boolean;
   title?: string;
   closeOnOverlayClick?: boolean;
+  /** 是否显示关闭按钮；false 时遮罩点击也不能关闭 */
+  closable?: boolean;
+  /** 遮罩是否放行指针事件，使侧边栏导航仍可点击 */
+  allowNavigation?: boolean;
   /** 弹窗宽度，不同内容类型可按需指定（表单类较窄、列表类较宽） */
   width?: string;
   /** 弹窗最大宽度 */
@@ -37,6 +46,8 @@ interface Props {
 const props = withDefaults(defineProps<Props>(), {
   title: '',
   closeOnOverlayClick: true,
+  closable: true,
+  allowNavigation: false,
   width: '90%',
   maxWidth: '600px',
 });
@@ -47,7 +58,7 @@ const emit = defineEmits<{
 }>();
 
 const handleOverlayClick = () => {
-  if (props.closeOnOverlayClick) {
+  if (props.closable && props.closeOnOverlayClick) {
     close();
   }
 };
@@ -70,6 +81,14 @@ const close = () => {
   justify-content: center;
   background-color: var(--overlay);
   z-index: var(--z-modal);
+}
+
+.modal-overlay-navigation {
+  pointer-events: none;
+
+  .modal-container {
+    pointer-events: auto;
+  }
 }
 
 .modal-container {

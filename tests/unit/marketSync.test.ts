@@ -1980,6 +1980,28 @@ describe('刷新证券池', () => {
   });
 });
 
+describe('直连更新证券名录', () => {
+  it('只写 securities 与同步时间，不创建任务、不改控制状态、不启动调度', async () => {
+    const fake = makeSdk({ codes: ['600519'], names: { sh600519: '贵州茅台' } });
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
+
+    const result = await service.refreshSecuritiesDirect();
+
+    expect(result.success).toBe(true);
+    expect(result.total).toBe(1);
+    expect(result.active).toBe(1);
+    expect(getSecurity(db, '600519')).toMatchObject({ exchange: 'SH', name: '贵州茅台' });
+    expect(getMarketMeta('securities_synced_at', db)).not.toBeNull();
+
+    expect(countTasks(db).total).toBe(0);
+    expect(getMarketMeta('sync_control_state', db)).toBeNull();
+    expect(getMarketMeta('sync_mode', db)).toBeNull();
+    expect(service.isRunning()).toBe(false);
+    expect(fake.requests).toHaveLength(0);
+    expect(listTradingCalendar(db)).toEqual([]);
+  });
+});
+
 describe('日线转换', () => {
   it('过滤区间外数据、按日期去重并保留源口径字段', () => {
     const bars = toDailyBars(

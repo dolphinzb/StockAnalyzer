@@ -20,6 +20,8 @@ import type {
   MarketSuspensionStatus,
   MarketSyncControlResult,
   MarketSyncMode,
+  SecuritiesRefreshResult,
+  SecuritiesRefreshStepUpdate,
   MarketSyncState,
   MarketSyncStatus,
 } from '../../shared/types';
@@ -229,6 +231,10 @@ export interface MarketSyncService {
   incremental(): Promise<MarketSyncControlResult>;
   /** 刷新证券池：只重跑 active_codes / delisted_codes，并补建新证券日线任务 */
   refreshUniverse(): Promise<MarketSyncControlResult>;
+  /** 直连抓取证券名录并写入本地库：不创建任务、不改控制状态、不启动调度 */
+  refreshSecuritiesDirect(
+    onStep?: (step: SecuritiesRefreshStepUpdate) => void
+  ): Promise<SecuritiesRefreshResult>;
   /** 只重置 failed 任务并启动调度 */
   retryFailed(): Promise<MarketSyncControlResult>;
   /** 查询当日停复牌状态 */
@@ -2193,6 +2199,23 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         lastError = message;
         setMarketMeta({ [META_CONTROL_STATE]: 'failed' }, db);
         log.error(`刷新证券池失败: ${message}`);
+        return { success: false, error: message };
+      }
+    },
+
+    async refreshSecuritiesDirect(
+      onStep?: (step: SecuritiesRefreshStepUpdate) => void
+    ): Promise<SecuritiesRefreshResult> {
+      try {
+        const result = await syncSecuritiesUniverse(
+          db,
+          { fetchText: limitedFetch, sdk: limitedSdk(), now, onStep },
+          'all'
+        );
+        return { success: true, total: result.total, active: result.active };
+      } catch (error) {
+        const message = describeSyncError(error);
+        log.error(`直连更新证券名录失败: ${message}`);
         return { success: false, error: message };
       }
     },

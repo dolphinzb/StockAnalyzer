@@ -4,14 +4,24 @@
  * 数据只经 market:securities:list 获取；加入自选复用 StockEditor 填写阈值。
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue';
+import Modal from '../components/Modal.vue';
 import StockEditor from '../components/StockEditor.vue';
 import { useNavigation } from '../composables/useNavigation';
+import { useToast } from '../composables/useToast';
+import { useSecuritiesUpdate } from '../composables/useSecuritiesUpdate';
+import {
+  acknowledgeRefreshSession,
+  refreshSession,
+  refreshVisible,
+} from '../stores/securitiesRefresh';
 import { useWatchlistStore } from '../stores/watchlist';
 import type { AddStockInput } from '../types';
 import type {
   MarketDataAPI,
   SecuritiesDirectoryItem,
   SecuritiesExchangeFilter,
+  SecuritiesRefreshStep,
+  SecuritiesRefreshStepStatus,
   SecuritiesStatusFilter,
   SecuritiesTypeFilter,
 } from '../../shared/types';
@@ -27,6 +37,7 @@ declare global {
 }
 
 const { navigate, navigateToMarketKline } = useNavigation();
+const { showToast } = useToast();
 const watchlistStore = useWatchlistStore();
 
 const keywordInput = ref('');
@@ -136,6 +147,69 @@ async function loadPage(): Promise<void> {
   }
 }
 
+const { updating, update: updateSecurities } = useSecuritiesUpdate({
+  getApi: () => window.marketDataAPI,
+  showToast,
+  reload: () => loadPage(),
+});
+
+const now = ref(Date.now());
+let elapsedTimer: ReturnType<typeof setInterval> | null = null;
+
+const updateDisabled = computed(() => loading.value || updating.value || refreshSession.value?.running === true);
+const stepTotal = computed(() => refreshSession.value?.steps.length ?? 0);
+const stepDoneCount = computed(
+  () => refreshSession.value?.steps.filter(step => step.status === 'done').length ?? 0
+);
+const stepFailedCount = computed(
+  () => refreshSession.value?.steps.filter(step => step.status === 'failed').length ?? 0
+);
+const industryStep = computed(
+  () => refreshSession.value?.steps.find(step => step.id === 'industry') ?? null
+);
+const industryRunning = computed(() => industryStep.value?.status === 'running');
+const industryProcessed = computed(() => refreshSession.value?.processed ?? 0);
+const industryTotal = computed(() => refreshSession.value?.total ?? 0);
+const progressPercent = computed(() => {
+  if (industryTotal.value <= 0) {
+    return 0;
+  }
+  return Math.min(100, Math.round((industryProcessed.value / industryTotal.value) * 100));
+});
+const elapsedText = computed(() => {
+  const session = refreshSession.value;
+  if (!session) {
+    return '';
+  }
+  const seconds = Math.max(0, Math.floor((now.value - session.startedAt) / 1000));
+  return `已用 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+});
+
+function stepStatusLabel(status: SecuritiesRefreshStepStatus): string {
+  if (status === 'running') {
+    return '进行中';
+  }
+  if (status === 'done') {
+    return '已完成';
+  }
+  if (status === 'failed') {
+    return '失败';
+  }
+  return '等待中';
+}
+
+function stepDurationText(step: SecuritiesRefreshStep): string {
+  const elapsedMs =
+    step.status === 'running' && step.startedAt
+      ? now.value - step.startedAt
+      : step.durationMs;
+  if (elapsedMs === undefined || Number.isNaN(elapsedMs)) {
+    return '';
+  }
+  const seconds = Math.max(0, Math.floor(elapsedMs / 1000));
+  return seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+}
+
 function onKeywordInput(event: Event): void {
   const value = (event.target as HTMLInputElement).value;
   keywordInput.value = value;
@@ -226,12 +300,19 @@ function goToMarketData(): void {
 
 onMounted(() => {
   void loadPage();
+  elapsedTimer = setInterval(() => {
+    now.value = Date.now();
+  }, 1000);
 });
 
 onUnmounted(() => {
   if (debounceTimer !== null) {
     clearTimeout(debounceTimer);
     debounceTimer = null;
+  }
+  if (elapsedTimer !== null) {
+    clearInterval(elapsedTimer);
+    elapsedTimer = null;
   }
 });
 </script>
@@ -245,8 +326,8 @@ onUnmounted(() => {
       </div>
       <div class="header-actions">
         <span v-if="hasLoaded && !error" class="result-count">共 {{ total }} 只证券</span>
-        <button class="btn btn-secondary" :disabled="loading" @click="loadPage">
-          {{ loading ? '刷新中…' : '刷新' }}
+        <button class="btn btn-primary" :disabled="updateDisabled" @click="updateSecurities">
+          {{ refreshSession?.running ? '更新中…' : '更新股票列表' }}
         </button>
       </div>
     </header>
@@ -392,6 +473,75 @@ onUnmounted(() => {
         条
       </span>
     </footer>
+
+    <Modal
+      :model-value="refreshVisible"
+      title="更新股票列表"
+      :closable="!refreshSession?.running"
+      :close-on-overlay-click="false"
+      :allow-navigation="true"
+      max-width="520px"
+      @close="acknowledgeRefreshSession"
+    >
+      <div class="refresh-progress">
+        <p class="refresh-summary" aria-live="polite">
+          步骤 {{ stepDoneCount }}/{{ stepTotal }}
+          <template v-if="industryTotal > 0"> · 行业 {{ industryProcessed }}/{{ industryTotal }}</template>
+          <template v-if="stepFailedCount > 0"> · {{ stepFailedCount }} 步失败</template>
+          · {{ elapsedText }}
+        </p>
+        <ul class="step-list">
+          <li
+            v-for="step in refreshSession?.steps ?? []"
+            :key="step.id"
+            class="step-item"
+            :class="`step-${step.status}`"
+            :title="stepStatusLabel(step.status)"
+          >
+            <span class="step-dot" aria-hidden="true"></span>
+            <span class="step-label">{{ step.label }}</span>
+            <span class="step-meta">
+              <template
+                v-if="step.id === 'industry' && step.status === 'running' && industryTotal > 0"
+              >
+                {{ industryProcessed }} / {{ industryTotal }}
+              </template>
+              <template v-else-if="step.count !== undefined">{{ step.count }} 只</template>
+              <template v-if="step.status === 'running' && step.startedAt">
+                · 已运行 {{ stepDurationText(step) }}
+              </template>
+              <template v-else-if="step.durationMs !== undefined">
+                · {{ stepDurationText(step) }}
+              </template>
+            </span>
+            <span v-if="step.error" class="step-error">{{ step.error }}</span>
+          </li>
+        </ul>
+        <div v-if="industryRunning && industryTotal > 0" class="progress-track">
+          <div class="progress-bar" :style="{ width: `${progressPercent}%` }"></div>
+        </div>
+        <p v-if="industryRunning" class="refresh-detail">
+          行业 {{ industryProcessed }} / {{ industryTotal }}（{{ progressPercent }}%）
+        </p>
+        <template v-if="!refreshSession?.running && refreshSession?.result">
+          <p
+            class="refresh-detail"
+            :class="refreshSession.result.success ? 'result-success' : 'result-error'"
+          >
+            {{ refreshSession.result.error ?? `名录 ${refreshSession.result.total ?? 0} 只，行业 ${refreshSession.result.industryUpdated ?? 0} 只已更新` }}
+          </p>
+        </template>
+      </div>
+      <template #footer>
+        <button
+          v-if="!refreshSession?.running"
+          class="btn btn-primary"
+          @click="acknowledgeRefreshSession"
+        >
+          关闭
+        </button>
+      </template>
+    </Modal>
 
     <StockEditor
       v-if="editorVisible"
@@ -615,5 +765,115 @@ onUnmounted(() => {
 
 .jump-input {
   width: 72px;
+}
+
+.refresh-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.refresh-summary {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-primary);
+}
+
+.refresh-detail {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.result-success {
+  color: var(--color-success);
+}
+
+.result-error {
+  color: var(--color-danger);
+}
+
+.step-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.step-item {
+  display: grid;
+  grid-template-columns: 10px 1fr auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+
+  &.step-running {
+    color: var(--text-primary);
+    background-color: var(--bg-tertiary);
+  }
+
+  &.step-failed {
+    color: var(--color-danger);
+  }
+}
+
+.step-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--border-color-strong);
+
+  .step-running & {
+    background-color: var(--color-primary);
+    animation: step-pulse 1s ease-in-out infinite;
+  }
+
+  .step-done & {
+    background-color: var(--color-success);
+  }
+
+  .step-failed & {
+    background-color: var(--color-danger);
+  }
+}
+
+.step-meta {
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.step-error {
+  grid-column: 2 / -1;
+  color: var(--color-danger);
+  word-break: break-all;
+}
+
+.progress-track {
+  height: 8px;
+  overflow: hidden;
+  background-color: var(--bg-tertiary);
+  border-radius: var(--radius-pill);
+}
+
+.progress-bar {
+  height: 100%;
+  background-color: var(--color-primary);
+  border-radius: var(--radius-pill);
+  transition: width 0.2s ease;
+}
+
+@keyframes step-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
 }
 </style>

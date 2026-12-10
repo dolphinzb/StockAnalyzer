@@ -13,7 +13,12 @@ import type {
   PatternSimilarityRequest,
   SecuritiesDirectoryPage,
   SecuritiesDirectoryQuery,
+  SecuritiesRefreshProgress,
+  SecuritiesRefreshStep,
+  SecuritiesRefreshStepUpdate,
+  SecuritiesRefreshStage,
 } from '../shared/types';
+import { SECURITIES_REFRESH_STEPS } from '../shared/types';
 import { IPC_CHANNELS } from '../shared/types';
 import {
   addStock,
@@ -1177,23 +1182,86 @@ function getIndustryFetchText(): MarketHttpFetch {
 let securitiesRefreshing = false;
 
 /** 直连更新证券名录与缺失行业：不创建任务、不写任何同步状态表 */
-handleValidated('market:securities:refresh', SCHEMAS.marketSecuritiesRefresh, async () => {
+handleValidated('market:securities:refresh', SCHEMAS.marketSecuritiesRefresh, async event => {
   if (securitiesRefreshing) {
     return { success: false, error: '股票列表更新正在进行中，请等待完成后再试' };
   }
   securitiesRefreshing = true;
+  const sender = (event as { sender?: { send?: (channel: string, payload: unknown) => void } } | null)
+    ?.sender;
+  const sendProgress = (progress: SecuritiesRefreshProgress): void => {
+    sender?.send?.(IPC_CHANNELS.SECURITIES_REFRESH_PROGRESS, progress);
+  };
+  const steps: SecuritiesRefreshStep[] = SECURITIES_REFRESH_STEPS.map(({ id, label }) => ({
+    id,
+    label,
+    status: 'pending',
+  }));
+  const snapshot = (): SecuritiesRefreshStep[] => steps.map(step => ({ ...step }));
+  const applyStep = (
+    update: SecuritiesRefreshStepUpdate,
+    stage: SecuritiesRefreshStage = 'universe'
+  ): void => {
+    const index = steps.findIndex(step => step.id === update.id);
+    if (index >= 0) {
+      steps[index] = { ...steps[index], ...update };
+    }
+    sendProgress({ stage, steps: snapshot() });
+  };
+
+  sendProgress({ stage: 'universe', steps: snapshot() });
   try {
-    const result = await getMarketSyncService().refreshSecuritiesDirect();
+    const result = await getMarketSyncService().refreshSecuritiesDirect(applyStep);
     if (!result.success) {
+      sendProgress({ stage: 'done', success: false, error: result.error, steps: snapshot() });
       return result;
     }
-    const industryUpdated = await refreshIndustriesDirect(getMarketDb(), {
-      fetchText: getIndustryFetchText(),
+    const industryStartedAt = Date.now();
+    applyStep(
+      { id: 'industry', status: 'running', startedAt: industryStartedAt },
+      'industry'
+    );
+    const industryUpdated = await refreshIndustriesDirect(
+      getMarketDb(),
+      { fetchText: getIndustryFetchText() },
+      {
+        onProgress: (processed, total) => {
+          sendProgress({ stage: 'industry', steps: snapshot(), processed, total });
+        },
+      }
+    );
+    applyStep(
+      {
+        id: 'industry',
+        status: 'done',
+        count: industryUpdated,
+        durationMs: Date.now() - industryStartedAt,
+      },
+      'industry'
+    );
+    const finalResult = { ...result, industryUpdated };
+    sendProgress({
+      stage: 'done',
+      success: true,
+      total: finalResult.total,
+      active: finalResult.active,
+      industryUpdated,
+      steps: snapshot(),
     });
-    return { ...result, industryUpdated };
+    return finalResult;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.error('IPC market:securities:refresh error:', message);
+    const running = steps.find(step => step.status === 'running');
+    if (running) {
+      applyStep({
+        id: running.id,
+        status: 'failed',
+        error: message,
+        durationMs: running.startedAt ? Date.now() - running.startedAt : undefined,
+      });
+    }
+    sendProgress({ stage: 'done', success: false, error: message, steps: snapshot() });
     return { success: false, error: message };
   } finally {
     securitiesRefreshing = false;

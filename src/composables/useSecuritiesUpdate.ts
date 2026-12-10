@@ -6,7 +6,11 @@
  */
 
 import { ref } from 'vue';
-import type { MarketDataAPI } from '../../shared/types';
+import type { MarketDataAPI, SecuritiesRefreshResult } from '../../shared/types';
+import {
+  finishRefreshSession,
+  startRefreshSession,
+} from '../stores/securitiesRefresh';
 import type { ToastType } from './useToast';
 
 export interface SecuritiesUpdateDeps {
@@ -28,8 +32,11 @@ export function useSecuritiesUpdate(deps: SecuritiesUpdateDeps) {
       return;
     }
     updating.value = true;
+    startRefreshSession();
+    let finalResult: SecuritiesRefreshResult = { success: false, error: '更新股票列表失败' };
     try {
       const result = await api.refreshSecurities();
+      finalResult = result;
       if (!result.success) {
         deps.showToast(result.error ?? '更新股票列表失败', 'error');
         return;
@@ -40,8 +47,11 @@ export function useSecuritiesUpdate(deps: SecuritiesUpdateDeps) {
         'success'
       );
     } catch (caught) {
-      deps.showToast(caught instanceof Error ? caught.message : String(caught), 'error');
+      const message = caught instanceof Error ? caught.message : String(caught);
+      finalResult = { success: false, error: message };
+      deps.showToast(message, 'error');
     } finally {
+      finishRefreshSession(finalResult);
       updating.value = false;
     }
   }

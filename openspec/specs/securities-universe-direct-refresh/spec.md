@@ -33,3 +33,37 @@ TBD - created by archiving change add-securities-directory-update. Update Purpos
 - **WHEN** 上一次直连更新已结束
 - **THEN** 新的调用正常执行抓取并返回最新结果
 
+### Requirement: 直连更新过程推送只读进度事件
+`market:securities:refresh` 在执行期间 SHALL 通过 `market:securities:refresh:progress` 向调用方推送只读进度事件。事件 MUST 包含 `stage`（`universe` / `industry` / `done`），行业阶段 MUST 包含已处理数与总数，完成阶段 MUST 包含最终结果。该事件 MUST NOT 写入任何数据库表，MUST NOT 提供取消或持久化状态的能力。
+
+#### Scenario: 名录阶段与行业阶段
+- **WHEN** 直连更新依次进入名录抓取与行业下载
+- **THEN** 系统先推送 `stage = universe` 事件，再推送若干 `stage = industry` 事件且带 `processed` 与 `total`
+
+#### Scenario: 完成事件
+- **WHEN** 名录与行业全部处理完成或名录抓取失败
+- **THEN** 系统推送 `stage = done` 事件，成功时带 `total` / `active` / `industryUpdated`，失败时带错误信息
+
+#### Scenario: 进度事件不产生副作用
+- **WHEN** 进度事件被推送和订阅
+- **THEN** `sync_state` 与 `security_industry_sync_state` 均不发生变化，且不产生可取消的任务
+
+### Requirement: 直连更新推送结构化步骤进度
+`market:securities:refresh` 的进度事件 SHALL 包含完整 `steps` 快照。步骤 MUST 覆盖上交所名录、深交所名录、北交所名录、上交所基金名录、深交所基金名录、SDK 代码列表、上交所退市清单、深交所退市清单、北交所退市兜底、写入名录与补齐行业。每步 MUST 包含 `id`、`label`、`status`，完成或失败时 MUST 包含耗时，抓取或行业步骤 MUST 包含已处理数量，失败时 MUST 包含错误信息。
+
+#### Scenario: 单步完成
+- **WHEN** 某个名录来源抓取成功
+- **THEN** 该步骤从 `running` 变为 `done`，并带有本次条数与耗时
+
+#### Scenario: 单步失败
+- **WHEN** 某个名录来源抛错或返回空结果
+- **THEN** 该步骤标记为 `failed` 并带错误信息，其它步骤继续执行
+
+#### Scenario: 合并写入
+- **WHEN** 名录来源处理结束并写入 `securities`
+- **THEN** `merge` 步骤标记为 `done` 并带最终总数；若全部来源失败则标记为 `failed`
+
+#### Scenario: 行业步骤无待补
+- **WHEN** 行业补齐发现没有缺失行业的个股
+- **THEN** 行业步骤标记为 `done`，数量为 0，并显示无需补齐
+

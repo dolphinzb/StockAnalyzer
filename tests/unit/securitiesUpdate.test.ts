@@ -1,6 +1,20 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MarketDataAPI } from '../../shared/types';
 import { useSecuritiesUpdate } from '../../src/composables/useSecuritiesUpdate';
+import {
+  refreshSession,
+  resetRefreshSession,
+  setSecuritiesRefreshApiGetter,
+} from '../../src/stores/securitiesRefresh';
+
+beforeEach(() => {
+  resetRefreshSession();
+  setSecuritiesRefreshApiGetter(() => undefined);
+});
+
+afterEach(() => {
+  resetRefreshSession();
+});
 
 function setup(api: Partial<MarketDataAPI>) {
   const refreshSecurities = vi.fn(
@@ -64,5 +78,17 @@ describe('更新股票列表交互', () => {
 
     expect(reload).not.toHaveBeenCalled();
     expect(showToast).toHaveBeenCalledWith('同步正在进行中', 'error');
+  });
+
+  it('未收到完成事件时以 Promise 结果写入终态', async () => {
+    const { update } = setup({
+      refreshSecurities: () =>
+        Promise.resolve({ success: true, total: 100, active: 90, industryUpdated: 5 }),
+    });
+
+    await update();
+
+    expect(refreshSession.value).toMatchObject({ running: false, stage: 'done' });
+    expect(refreshSession.value?.result).toMatchObject({ success: true, total: 100 });
   });
 });

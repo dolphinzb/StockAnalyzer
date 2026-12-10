@@ -177,11 +177,18 @@ describe('直连补齐缺失行业', () => {
       throw new Error(`非预期请求：${request.url}`);
     });
 
+    const onProgress = vi.fn();
     const written = await refreshIndustriesDirect(db, { fetchText }, {
       limiter: { sleep: async () => {}, random: () => 0 },
+      onProgress,
     });
 
     expect(written).toBe(1);
+    expect(onProgress.mock.calls).toEqual([
+      [0, 2],
+      [1, 2],
+      [2, 2],
+    ]);
     expect(getSecurityIndustry(db, '600519')).toMatchObject({
       industry: '食品饮料-饮料-白酒',
       source: 'eastmoney-f10',

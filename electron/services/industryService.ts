@@ -383,12 +383,15 @@ export async function refreshIndustriesDirect(
   deps: { fetchText: MarketHttpFetch },
   options: {
     limiter?: { random?: () => number; sleep?: (ms: number) => Promise<void> };
+    onProgress?: (processed: number, total: number) => void;
   } = {}
 ): Promise<number> {
   const targets = listStocksMissingIndustry(db);
   if (targets.length === 0) {
+    options.onProgress?.(0, 0);
     return 0;
   }
+  options.onProgress?.(0, targets.length);
 
   const limiter = createJitteredRateLimiter({
     minIntervalMs: INDUSTRY_REQUEST_MIN_INTERVAL_MS,
@@ -398,26 +401,28 @@ export async function refreshIndustriesDirect(
   });
   let buffer: IndustryWriteItem[] = [];
   let written = 0;
+  let processed = 0;
 
   for (const item of targets) {
-    let outcome: IndustryFetchOutcome;
     try {
-      outcome = await fetchWithRetry(deps, item.code, item.exchange, limiter);
+      const outcome: IndustryFetchOutcome = await fetchWithRetry(deps, item.code, item.exchange, limiter);
+      if (outcome.status === 'success') {
+        const now = Math.floor(Date.now() / 1000);
+        buffer.push({ code: item.code, industry: outcome.industry, source: INDUSTRY_SOURCE, syncedAt: now });
+        if (buffer.length >= BATCH_SIZE) {
+          written += saveIndustryValuesOnly(db, buffer, now);
+          buffer = [];
+        }
+      } else {
+        log.debug(`直连行业补齐跳过 ${item.code}: ${outcome.reason}`);
+      }
     } catch (error) {
       log.warn(
         `直连行业补齐失败 ${item.code}: ${error instanceof Error ? error.message : String(error)}`
       );
-      continue;
-    }
-    if (outcome.status === 'skipped') {
-      log.debug(`直连行业补齐跳过 ${item.code}: ${outcome.reason}`);
-      continue;
-    }
-    const now = Math.floor(Date.now() / 1000);
-    buffer.push({ code: item.code, industry: outcome.industry, source: INDUSTRY_SOURCE, syncedAt: now });
-    if (buffer.length >= BATCH_SIZE) {
-      written += saveIndustryValuesOnly(db, buffer, now);
-      buffer = [];
+    } finally {
+      processed += 1;
+      options.onProgress?.(processed, targets.length);
     }
   }
   if (buffer.length > 0) {

@@ -57,6 +57,7 @@ import {
   type MarketSecurityRow,
 } from '../../electron/services/marketRepository';
 import { latestTradingDay, nextTradingDay } from '../../electron/services/marketSyncPolicy';
+import type { SecuritiesRefreshStepUpdate } from '../../shared/types';
 
 let db: MarketDatabase;
 
@@ -774,6 +775,38 @@ describe('证券池合并优先级', () => {
 
     expect(getSecurity(db, '159915')?.type).toBe('FUND');
     expect(searchSecurities(db, { keyword: '159915' }).items[0].type).toBe('FUND');
+  });
+});
+
+describe('证券池步骤进度', () => {
+  it('按来源上报 running / done / failed，并在合并后上报总数', async () => {
+    const updates: SecuritiesRefreshStepUpdate[] = [];
+    const deps: UniverseDeps = {
+      fetchText: async request => {
+        if (request.url.includes('query.sse.com.cn')) {
+          return JSON.stringify({ result: [], pageHelp: { total: 0, pageCount: 0 } });
+        }
+        if (request.url.includes('szse.cn')) {
+          return JSON.stringify([]);
+        }
+        return JSON.stringify({ data: { content: [], page: { totalPages: 0 } } });
+      },
+      sdk: {
+        getHistoryKline: async () => [],
+        getAShareCodeList: async () => ['600519'],
+        getTradingCalendar: async () => [],
+      },
+      onStep: update => updates.push(update),
+    };
+
+    await syncSecuritiesUniverse(db, deps, 'active');
+
+    const byId = new Map(updates.map(update => [update.id, update]));
+    expect(byId.get('sdk_codes')).toMatchObject({ status: 'done', count: 1 });
+    expect(byId.get('sse_active')).toMatchObject({ status: 'failed' });
+    expect(byId.get('merge')).toMatchObject({ status: 'done', count: 1 });
+    expect(updates.some(update => update.status === 'running')).toBe(true);
+    expect(byId.get('sdk_codes')?.durationMs).toBeGreaterThanOrEqual(0);
   });
 });
 

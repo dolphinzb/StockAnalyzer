@@ -21,6 +21,7 @@ import type {
   MarketSyncControlResult,
   MarketSyncMode,
   SecuritiesRefreshResult,
+  SecuritiesRefreshStepUpdate,
   MarketSyncState,
   MarketSyncStatus,
 } from '../../shared/types';
@@ -231,7 +232,9 @@ export interface MarketSyncService {
   /** 刷新证券池：只重跑 active_codes / delisted_codes，并补建新证券日线任务 */
   refreshUniverse(): Promise<MarketSyncControlResult>;
   /** 直连抓取证券名录并写入本地库：不创建任务、不改控制状态、不启动调度 */
-  refreshSecuritiesDirect(): Promise<SecuritiesRefreshResult>;
+  refreshSecuritiesDirect(
+    onStep?: (step: SecuritiesRefreshStepUpdate) => void
+  ): Promise<SecuritiesRefreshResult>;
   /** 只重置 failed 任务并启动调度 */
   retryFailed(): Promise<MarketSyncControlResult>;
   /** 查询当日停复牌状态 */
@@ -2200,11 +2203,13 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       }
     },
 
-    async refreshSecuritiesDirect(): Promise<SecuritiesRefreshResult> {
+    async refreshSecuritiesDirect(
+      onStep?: (step: SecuritiesRefreshStepUpdate) => void
+    ): Promise<SecuritiesRefreshResult> {
       try {
         const result = await syncSecuritiesUniverse(
           db,
-          { fetchText: limitedFetch, sdk: limitedSdk(), now },
+          { fetchText: limitedFetch, sdk: limitedSdk(), now, onStep },
           'all'
         );
         return { success: true, total: result.total, active: result.active };

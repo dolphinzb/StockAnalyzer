@@ -93,8 +93,7 @@ import {
   getLogDir,
   getLogFilePath,
   isValidLogDate,
-  listLogDates,
-  migrateLegacyLogs
+  listLogDates
 } from './services/logService';
 import {
   SCHEMAS,
@@ -128,10 +127,6 @@ function handleValidated(
 /** 日志目录（<userData>/logs） */
 const LOG_DIR = getLogDir();
 
-// 存量日志迁移必须早于 electron-log 的首次写入：否则默认的 main.log
-// 会被重新创建，迁移结果被破坏。迁移函数本身不写日志，结果在配置完成后输出。
-const legacyMigration = migrateLegacyLogs(LOG_DIR);
-
 log.transports.file.level = 'info';
 log.transports.console.level = 'debug';
 // 关闭按大小轮转：改由按自然日分文件管理，不再产生 main.old.log
@@ -153,13 +148,6 @@ log.transports.file.resolvePathFn = (_variables, message) => {
 };
 
 log.info('Application starting...');
-
-for (const item of legacyMigration.renamed) {
-  log.info(`存量日志已迁移: ${item.from} -> ${item.to}`);
-}
-for (const item of legacyMigration.skipped) {
-  log.warn(`存量日志未迁移（目标已存在）: ${item.from} -> ${item.to}`);
-}
 
 /** 上次执行清理的日期，避免每分钟重复扫描目录 */
 let lastCleanupDate = '';
@@ -1358,7 +1346,7 @@ handleValidated(
   SCHEMAS.analysisPatternSimilarityHits,
   (_event, query: { requestId: string; offset: number; limit?: number }) => {
     log.debug('IPC: analysis:pattern-similarity:hits', query.requestId, query.offset, query.limit ?? 50);
-    return readPatternSimilarityHits({ db: getMarketDb(), query });
+    return readPatternSimilarityHits({ query });
   }
 );
 

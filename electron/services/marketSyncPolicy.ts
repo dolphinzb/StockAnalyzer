@@ -5,6 +5,8 @@
  * 交易日推进、任务键生成。本模块不依赖 electron 运行时。
  */
 
+import type { MarketDataKind } from '../../shared/types';
+
 /** 全量回填统一起点（早于 A 股首个交易日，由数据源按上市日截断） */
 export const BACKFILL_START_DATE = '19900101';
 
@@ -310,14 +312,8 @@ export function computeNextRetryAt(options: {
   return options.now + Math.max(delay, retryAfter);
 }
 
-/** 数据任务类型 */
-export type MarketDataKind =
-  | 'active_codes'
-  | 'delisted_codes'
-  | 'calendar'
-  | 'raw_daily'
-  | 'qfq_daily'
-  | 'hfq_daily';
+/** 数据任务类型（复用 shared/types 的统一定义，不再本地重复声明） */
+export type { MarketDataKind };
 
 /** 市场级任务使用的固定伪代码 */
 export const MARKET_TASK_CODE = '__MARKET__';
@@ -329,7 +325,6 @@ export const MARKET_LEVEL_KINDS: readonly MarketDataKind[] = ['active_codes', 'd
  * 股票级日线任务类型
  *
  * 一只证券只生成一个日线任务：一次请求取回原始日线后，qfq/hfq 因子由同一批数据在本地推导。
- * `qfq_daily / hfq_daily` 仅保留在类型与标签中，用于兼容历史 `sync_state` 行与前端展示，不再生成。
  */
 export const DAILY_KINDS: readonly MarketDataKind[] = ['raw_daily'];
 
@@ -339,8 +334,6 @@ export const DATA_KIND_LABELS: Record<MarketDataKind, string> = {
   delisted_codes: '退市证券清单',
   calendar: '交易日历',
   raw_daily: '原始日线',
-  qfq_daily: '前复权日线',
-  hfq_daily: '后复权日线',
 };
 
 /**

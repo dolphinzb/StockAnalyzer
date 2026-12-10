@@ -1648,7 +1648,7 @@ export function summarizeIncrementalTasks(
      FROM sync_state s
      JOIN securities sec ON sec.code = s.stock_code
      WHERE sec.is_active = 1
-       AND s.data_kind IN ('raw_daily', 'qfq_daily', 'hfq_daily')`,
+       AND s.data_kind = 'raw_daily'`,
     [],
     db
   );
@@ -1733,7 +1733,14 @@ export function summarizeIncrementalTasks(
 
 /** 任务状态计数 */
 export function countTasks(db: MarketDatabase): MarketTaskCounts {
-  const rows = queryMarketRows('SELECT status, COUNT(*) FROM sync_state GROUP BY status', [], db);
+  // 只统计当前任务口径，避免残留的旧复权任务行放大任务总数
+  const rows = queryMarketRows(
+    `SELECT status, COUNT(*) FROM sync_state
+     WHERE data_kind IN ('active_codes', 'delisted_codes', 'calendar', 'raw_daily')
+     GROUP BY status`,
+    [],
+    db
+  );
   const counts: MarketTaskCounts = {
     total: 0,
     pending: 0,
@@ -1756,7 +1763,7 @@ export function countTasks(db: MarketDatabase): MarketTaskCounts {
 /** 日线任务数量（按状态过滤可选） */
 export function countDailyTasks(db: MarketDatabase, status?: MarketTaskStatus): number {
   const params: unknown[] = [];
-  let sql = `SELECT COUNT(*) FROM sync_state WHERE data_kind IN ('raw_daily', 'qfq_daily', 'hfq_daily')`;
+  let sql = `SELECT COUNT(*) FROM sync_state WHERE data_kind = 'raw_daily'`;
   if (status) {
     sql += ' AND status = ?';
     params.push(status);
@@ -1769,7 +1776,7 @@ export function countUnfinishedDailyTasks(db: MarketDatabase): number {
   return Number(
     queryMarketValue<number>(
       `SELECT COUNT(*) FROM sync_state
-       WHERE data_kind IN ('raw_daily', 'qfq_daily', 'hfq_daily')
+       WHERE data_kind = 'raw_daily'
          AND status IN ('pending', 'running')`,
       [],
       db
@@ -1802,7 +1809,9 @@ export interface MarketFailedTaskRow {
 export function listFailedTasks(db: MarketDatabase, limit = 50): MarketFailedTaskRow[] {
   const rows = queryMarketRows(
     `SELECT task_key, stock_code, data_kind, retry_count, last_error, next_retry_at
-     FROM sync_state WHERE status = 'failed'
+     FROM sync_state
+     WHERE status = 'failed'
+       AND data_kind IN ('active_codes', 'delisted_codes', 'calendar', 'raw_daily')
      ORDER BY updated_at DESC LIMIT ?`,
     [Math.max(1, Math.floor(limit))],
     db
@@ -1827,46 +1836,6 @@ export function lastFailedError(db: MarketDatabase): string | null {
     db
   );
   return value === null ? null : String(value);
-}
-
-/**
- * 清理按复权类型拆分的旧日线任务（升级到一证券一任务时执行一次）
- *
- * `qfq_daily / hfq_daily` 任务没有数据产物（因子写入 `adjust_factors`），
- * 删除任务行不影响任何行情数据。
- * @returns 删除的任务数
- */
-export function purgeLegacyDailyTasks(db: MarketDatabase): number {
-  return executeMarket(
-    `DELETE FROM sync_state WHERE data_kind IN ('qfq_daily', 'hfq_daily')`,
-    [],
-    db
-  );
-}
-
-/**
- * 列出「日线任务已成功但因子缺失或不完整」的证券
- *
- * 一证券一任务改造后，因子由同一任务内的原始日线推导；旧库中因子缺失的证券
- * 需要重置任务补算，因子完整的证券保持不动，避免重复下载。
- * @returns 需要补算因子的证券代码
- */
-export function listStocksWithIncompleteFactors(db: MarketDatabase): string[] {
-  const rows = queryMarketRows(
-    `SELECT s.stock_code
-     FROM sync_state s
-     WHERE s.data_kind = 'raw_daily'
-       AND s.status = 'success'
-       AND s.stock_code IS NOT NULL
-       AND (SELECT COUNT(*) FROM adjust_factors f WHERE f.stock_code = s.stock_code)
-           < (SELECT COUNT(*) FROM kline_daily_raw r WHERE r.stock_code = s.stock_code)
-     ORDER BY s.stock_code`,
-    [],
-    db
-  );
-  return rows
-    .map(row => (row[0] === null || row[0] === undefined ? '' : String(row[0])))
-    .filter(code => code !== '');
 }
 
 /**
@@ -1970,7 +1939,7 @@ export function listDailyTasks(
 ): Array<{ stockCode: string | null; dataKind: MarketDataKind; lastSuccessDate: string | null; status: MarketTaskStatus }> {
   const rows = queryMarketRows(
     `SELECT stock_code, data_kind, last_success_date, status FROM sync_state
-     WHERE data_kind IN ('raw_daily', 'qfq_daily', 'hfq_daily')`,
+     WHERE data_kind = 'raw_daily'`,
     [],
     db
   );

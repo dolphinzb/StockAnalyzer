@@ -5,14 +5,11 @@
  * - 计算日志目录与按天分文件的路径
  * - 枚举保留窗口内可用的日志日期
  * - 清理超出保留窗口的日志文件
- * - 将存量 main.log / main.old.log 迁移为按天命名
  *
- * 本模块**不输出任何日志**：存量迁移发生在 electron-log 初始化之前，
- * 此时调用 log 会按默认配置重新创建 main.log，破坏迁移结果。
- * 迁移与清理的结果由调用方（主进程入口）负责记录。
+ * 本模块**不输出任何日志**：清理结果由调用方（主进程入口）负责记录。
  */
 
-import { existsSync, readdirSync, renameSync, statSync, unlinkSync } from 'fs';
+import { existsSync, readdirSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { app } from 'electron';
 
@@ -21,9 +18,6 @@ const LOG_FILE_PATTERN = /^main-(\d{4}-\d{2}-\d{2})\.log$/;
 
 /** 保留天数（含当天） */
 export const LOG_RETENTION_DAYS = 30;
-
-/** 存量日志文件名，迁移后不再产生 */
-const LEGACY_LOG_FILES = ['main.log', 'main.old.log'] as const;
 
 /**
  * 格式化为本地日期字符串（YYYY-MM-DD）
@@ -151,44 +145,3 @@ export function cleanupExpiredLogs(logDir: string, today: Date = new Date()): st
   return deleted;
 }
 
-/** 存量日志迁移结果 */
-export interface LegacyLogMigrationResult {
-  /** 已重命名的文件 */
-  renamed: Array<{ from: string; to: string }>;
-  /** 因目标已存在而跳过的文件 */
-  skipped: Array<{ from: string; to: string }>;
-}
-
-/**
- * 迁移存量日志：main.log / main.old.log 按各自最后修改时间的本地日期重命名
- * 幂等：源文件不存在时不做任何操作；目标已存在时跳过且不覆盖
- * @param logDir 日志目录
- * @returns 迁移结果
- */
-export function migrateLegacyLogs(logDir: string): LegacyLogMigrationResult {
-  const result: LegacyLogMigrationResult = { renamed: [], skipped: [] };
-
-  if (!existsSync(logDir)) {
-    return result;
-  }
-
-  for (const legacyName of LEGACY_LOG_FILES) {
-    const sourcePath = join(logDir, legacyName);
-    if (!existsSync(sourcePath)) {
-      continue;
-    }
-
-    const targetName = `main-${formatLogDate(statSync(sourcePath).mtime)}.log`;
-    const targetPath = join(logDir, targetName);
-
-    if (existsSync(targetPath)) {
-      result.skipped.push({ from: legacyName, to: targetName });
-      continue;
-    }
-
-    renameSync(sourcePath, targetPath);
-    result.renamed.push({ from: legacyName, to: targetName });
-  }
-
-  return result;
-}

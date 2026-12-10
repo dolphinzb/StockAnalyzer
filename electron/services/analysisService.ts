@@ -696,9 +696,8 @@ export function runPatternSimilarity(options: PatternSimilarityRunOptions): Patt
   };
 }
 
-/** 分页读取命中明细的参数（`db` 仅为兼容旧签名保留，路径已预计算不再回库） */
+/** 分页读取命中明细的参数（路径已预计算，不再回库） */
 export interface PatternSimilarityHitsOptions {
-  db: MarketDatabase;
   query: PatternSimilarityHitsQuery;
 }
 

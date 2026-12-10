@@ -16,7 +16,6 @@ import {
   getLogFilePath,
   isValidLogDate,
   listLogDates,
-  migrateLegacyLogs,
 } from '../../electron/services/logService';
 
 let logDir: string;
@@ -135,40 +134,3 @@ describe('cleanupExpiredLogs', () => {
   });
 });
 
-describe('migrateLegacyLogs', () => {
-  it('按 mtime 日期重命名存量日志', () => {
-    const mtime = new Date(2026, 10, 9, 10, 30, 0);
-    createLogFile('main.log', mtime);
-
-    const result = migrateLegacyLogs(logDir);
-
-    expect(result.renamed).toEqual([{ from: 'main.log', to: 'main-2026-11-09.log' }]);
-    expect(listLogDates(logDir, mtime)).toContain('2026-11-09');
-  });
-
-  it('目标文件已存在时跳过且不覆盖', () => {
-    const mtime = new Date(2026, 10, 9, 10, 30, 0);
-    createLogFile('main-2026-11-09.log', mtime);
-    createLogFile('main.log', mtime);
-
-    const result = migrateLegacyLogs(logDir);
-
-    expect(result.skipped).toEqual([{ from: 'main.log', to: 'main-2026-11-09.log' }]);
-    expect(result.renamed).toEqual([]);
-  });
-
-  it('重复执行不再迁移（幂等）', () => {
-    createLogFile('main.log', new Date(2026, 10, 9, 10, 30, 0));
-
-    expect(migrateLegacyLogs(logDir).renamed).toHaveLength(1);
-
-    const second = migrateLegacyLogs(logDir);
-    expect(second.renamed).toEqual([]);
-    expect(second.skipped).toEqual([]);
-  });
-
-  it('目录不存在时返回空结果', () => {
-    const result = migrateLegacyLogs(join(logDir, 'not-exists'));
-    expect(result).toEqual({ renamed: [], skipped: [] });
-  });
-});

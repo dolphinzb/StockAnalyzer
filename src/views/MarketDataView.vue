@@ -176,8 +176,6 @@ const KIND_LABELS: Record<MarketDataKind, string> = {
   delisted_codes: '退市证券清单',
   calendar: '交易日历',
   raw_daily: '原始日线',
-  qfq_daily: '前复权日线',
-  hfq_daily: '后复权日线',
 };
 
 const state = computed<MarketSyncState>(() => status.value?.state ?? 'idle');

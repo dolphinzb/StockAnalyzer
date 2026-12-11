@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { onBeforeUnmount, ref, watch } from 'vue';
 import Modal from './Modal.vue';
-import type { PositionAPI } from '../types';
+import type { MarketDataAPI, PositionAPI, SecuritiesDirectoryItem } from '../../shared/types';
+import { buildTradeSecuritySearchQuery, pickSecurityCandidate } from '../utils/tradeStockSearch';
 
+// 股票代码直接检索本地证券名录（market_data.db 的 securities 表），不再调用远端行情接口
 declare global {
   interface Window {
     positionApi: PositionAPI;
+    marketDataAPI?: MarketDataAPI;
   }
 }
 
@@ -35,7 +38,17 @@ const tradeDate = ref(new Date().toISOString().split('T')[0]);
 const tradePrice = ref<number | string>('');
 const tradeCount = ref<number | string>('');
 const errorMessage = ref('');
-const isLoadingStockName = ref(false);
+const candidates = ref<SecuritiesDirectoryItem[]>([]);
+const showCandidates = ref(false);
+const isSearching = ref(false);
+
+/** 输入去抖：避免逐键发起名录查询 */
+const SEARCH_DEBOUNCE_MS = 250;
+
+let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+let searchSeq = 0;
+/** 当前候选列表对应的关键字，失焦回填时复用同一批结果 */
+let searchedKeyword = '';
 
 watch(() => props.record, (record) => {
   if (record) {
@@ -48,35 +61,142 @@ watch(() => props.record, (record) => {
   }
 }, { immediate: true });
 
-async function handleStockCodeBlur() {
-  await fetchStockName();
+/** 本地证券名录检索：关键字按代码或名称包含匹配（含退市证券） */
+async function querySecurities(keyword: string): Promise<SecuritiesDirectoryItem[]> {
+  const api = window.marketDataAPI;
+  if (!api) {
+    return [];
+  }
+  const page = await api.listSecurities(buildTradeSecuritySearchQuery(keyword));
+  return page.items;
 }
 
-async function handleStockCodeEnter(event: KeyboardEvent) {
-  if (event.key === 'Enter') {
-    event.preventDefault();
-    await fetchStockName();
+function resetCandidates() {
+  candidates.value = [];
+  showCandidates.value = false;
+  searchedKeyword = '';
+}
+
+function cancelPendingSearch() {
+  if (debounceTimer !== null) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
   }
 }
 
-async function fetchStockName() {
-  const code = stockCode.value.trim();
-  if (!code || props.record) {
+function scheduleSearch(keyword: string) {
+  cancelPendingSearch();
+  if (!keyword) {
+    resetCandidates();
+    return;
+  }
+  debounceTimer = setTimeout(() => {
+    debounceTimer = null;
+    void runSearch(keyword);
+  }, SEARCH_DEBOUNCE_MS);
+}
+
+async function runSearch(keyword: string) {
+  const seq = ++searchSeq;
+  isSearching.value = true;
+  try {
+    const items = await querySecurities(keyword);
+    if (seq !== searchSeq) {
+      return;
+    }
+    candidates.value = items;
+    searchedKeyword = keyword;
+    showCandidates.value = items.length > 0;
+  } catch (error) {
+    if (seq !== searchSeq) {
+      return;
+    }
+    console.error('Failed to search securities:', error);
+    resetCandidates();
+  } finally {
+    if (seq === searchSeq) {
+      isSearching.value = false;
+    }
+  }
+}
+
+function handleStockCodeInput(event: Event) {
+  if (props.record) {
+    return;
+  }
+  scheduleSearch((event.target as HTMLInputElement).value.trim());
+}
+
+function handleStockCodeFocus() {
+  if (!props.record && candidates.value.length > 0) {
+    showCandidates.value = true;
+  }
+}
+
+/** 选中候选后回填代码与名称 */
+function selectCandidate(item: SecuritiesDirectoryItem) {
+  stockCode.value = item.code;
+  stockName.value = item.name;
+  resetCandidates();
+}
+
+/** 失焦/回车回填：精确命中只补名称，名称关键字唯一命中才补全代码，多候选不改写 */
+async function resolveStockName() {
+  const keyword = stockCode.value.trim();
+  if (!keyword || props.record) {
     return;
   }
 
-  isLoadingStockName.value = true;
+  const seq = ++searchSeq;
+  isSearching.value = true;
   try {
-    const result = await window.positionApi.getStockName(code);
-    if (result.success && result.stockName) {
-      stockName.value = result.stockName;
+    const items = searchedKeyword === keyword ? candidates.value : await querySecurities(keyword);
+    if (seq !== searchSeq) {
+      return;
     }
+    const picked = pickSecurityCandidate(items, keyword);
+    if (!picked) {
+      return;
+    }
+    if (picked.code !== keyword) {
+      stockCode.value = picked.code;
+    }
+    stockName.value = picked.name;
   } catch (error) {
-    console.error('Failed to fetch stock name:', error);
+    console.error('Failed to resolve stock name:', error);
   } finally {
-    isLoadingStockName.value = false;
+    if (seq === searchSeq) {
+      isSearching.value = false;
+      resetCandidates();
+    }
   }
 }
+
+async function handleStockCodeBlur() {
+  // 候选点击走 mousedown.prevent，正常失焦时收起列表并回填名称
+  cancelPendingSearch();
+  showCandidates.value = false;
+  await resolveStockName();
+}
+
+async function handleStockCodeEnter(event: KeyboardEvent) {
+  if (event.key !== 'Enter') {
+    return;
+  }
+  event.preventDefault();
+  if (showCandidates.value) {
+    const picked = pickSecurityCandidate(candidates.value, stockCode.value.trim());
+    if (picked) {
+      selectCandidate(picked);
+      return;
+    }
+  }
+  await handleStockCodeBlur();
+}
+
+onBeforeUnmount(() => {
+  cancelPendingSearch();
+});
 
 /**
  * 验证价格输入，确保最多4位小数
@@ -174,19 +294,38 @@ function handleClose() {
     <form class="editor-form" @submit.prevent="handleSubmit">
       <div class="form-item">
         <label class="form-label" for="stockCode">股票代码</label>
-        <div class="input-with-loading">
+        <div class="code-field">
           <input
             id="stockCode"
             v-model="stockCode"
             class="input"
             type="text"
-            placeholder="如: 600519"
+            placeholder="如: 600519 / 茅台"
+            autocomplete="off"
             :disabled="!!record"
+            @input="handleStockCodeInput"
+            @focus="handleStockCodeFocus"
             @blur="handleStockCodeBlur"
             @keydown="handleStockCodeEnter"
           />
-          <span v-if="isLoadingStockName" class="loading-indicator">...</span>
+          <span v-if="isSearching" class="loading-indicator">...</span>
+          <div v-if="showCandidates && candidates.length" class="candidate-list">
+            <button
+              v-for="item in candidates"
+              :key="item.code"
+              type="button"
+              class="candidate-item"
+              @mousedown.prevent="selectCandidate(item)"
+            >
+              <span class="candidate-code">{{ item.code }}</span>
+              <span class="candidate-name">{{ item.name }}</span>
+              <span class="candidate-meta" :class="{ 'is-delisted': !item.isActive }">
+                {{ item.exchange }}{{ item.isActive ? '' : ' · 退市' }}
+              </span>
+            </button>
+          </div>
         </div>
+        <span class="helper-text">输入代码或名称，从本地证券名录中选择</span>
       </div>
 
       <div class="form-item">
@@ -260,7 +399,7 @@ function handleClose() {
   gap: var(--space-4);
 }
 
-.input-with-loading {
+.code-field {
   position: relative;
   display: flex;
   align-items: center;
@@ -274,6 +413,79 @@ function handleClose() {
     right: var(--space-2);
     font-size: var(--font-size-sm);
     color: var(--text-secondary);
+    animation: pulse 1.5s ease-in-out infinite;
+  }
+}
+
+.candidate-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 20;
+  width: 100%;
+  max-height: 14rem;
+  overflow-y: auto;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+
+.candidate-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  height: auto;
+  padding: var(--space-2) var(--space-3);
+  border: none;
+  border-bottom: 1px solid var(--border-color-light);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  text-align: left;
+  cursor: pointer;
+
+  &:last-child {
+    border-bottom: none;
+  }
+
+  &:hover {
+    background-color: var(--bg-tertiary);
+  }
+}
+
+.candidate-code {
+  flex-shrink: 0;
+  font-family: monospace;
+  color: var(--text-secondary);
+}
+
+.candidate-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.candidate-meta {
+  flex-shrink: 0;
+  margin-left: auto;
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+
+  &.is-delisted {
+    color: var(--color-warning, var(--color-danger));
+  }
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.5;
   }
 }
 

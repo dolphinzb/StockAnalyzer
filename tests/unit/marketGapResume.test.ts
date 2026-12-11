@@ -205,6 +205,13 @@ describe('东财日期探针', () => {
     expect(url.searchParams.get('klt')).toBe('101');
     expect(url.searchParams.get('fqt')).toBe('0');
     expect(url.searchParams.get('fields2')).toBe('f51');
+
+    // 探针按调用方给定的缺口区间请求，不再固定取全历史
+    const ranged = new URL(
+      buildEastmoneyKlineUrl({ code: '160618', exchange: 'SZ' }, '2024-01-08', '2024-12-31')
+    );
+    expect(ranged.searchParams.get('beg')).toBe('20240108');
+    expect(ranged.searchParams.get('end')).toBe('20241231');
   });
 
   it('解析日期列并升序去重', () => {

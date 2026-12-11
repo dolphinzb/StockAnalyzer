@@ -929,6 +929,55 @@ export function getRawDateRange(
   };
 }
 
+/**
+ * 读取某股票早于指定日期的最后一根原始日线日期
+ *
+ * 区间更新用它作请求锚点：锚点必须是该证券自己确实有数据的日子，
+ * 停牌/复牌股不能用市场日历的前一交易日代替。
+ */
+export function readLastRawDateBefore(
+  db: MarketDatabase,
+  stockCode: string,
+  date: string
+): string | null {
+  const value = queryMarketValue<string>(
+    'SELECT MAX(trade_date) FROM kline_daily_raw WHERE stock_code = ? AND trade_date < ?',
+    [stockCode, date],
+    db
+  );
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+/** 批量读取各股票早于指定日期的最后一根原始日线日期（按 500 只分块，避免 SQL 变量数超限） */
+export function readLastRawDatesBefore(
+  db: MarketDatabase,
+  stockCodes: readonly string[],
+  date: string
+): Map<string, string> {
+  const result = new Map<string, string>();
+  const codes = Array.from(new Set(stockCodes.filter(code => code !== '')));
+  const chunkSize = 500;
+  for (let index = 0; index < codes.length; index += chunkSize) {
+    const chunk = codes.slice(index, index + chunkSize);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = queryMarketRows(
+      `SELECT stock_code, MAX(trade_date) FROM kline_daily_raw
+       WHERE trade_date < ? AND stock_code IN (${placeholders})
+       GROUP BY stock_code`,
+      [date, ...chunk],
+      db
+    );
+    for (const row of rows) {
+      const code = String(row[0] ?? '');
+      const value = row[1] === null || row[1] === undefined ? '' : String(row[1]);
+      if (code !== '' && value !== '') {
+        result.set(code, value);
+      }
+    }
+  }
+  return result;
+}
+
 /** 因子写入行 */
 export interface MarketFactorRow {
   tradeDate: string;
@@ -1039,6 +1088,55 @@ export function readAdjustFactors(
     }
   }
   return factors;
+}
+
+/** 读取某股票某复权类型不晚于指定日期的最近一个因子值 */
+export function readAdjustFactorOnOrBefore(
+  db: MarketDatabase,
+  stockCode: string,
+  adjust: 'qfq' | 'hfq',
+  date: string
+): number | null {
+  const column = adjust === 'qfq' ? 'qfq_factor' : 'hfq_factor';
+  const value = queryMarketValue<number | null>(
+    `SELECT ${column} FROM adjust_factors
+     WHERE stock_code = ? AND trade_date <= ?
+     ORDER BY trade_date DESC LIMIT 1`,
+    [stockCode, date],
+    db
+  );
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** 是否存在晚于指定日期的原始日线（区间更新判定是否为尾部） */
+export function hasRawBarAfter(db: MarketDatabase, stockCode: string, date: string): boolean {
+  const value = queryMarketValue<number>(
+    'SELECT 1 FROM kline_daily_raw WHERE stock_code = ? AND trade_date > ? LIMIT 1',
+    [stockCode, date],
+    db
+  );
+  return value !== null;
+}
+
+/** 读取某股票指定区间的因子行（增量写入前的一致性校验） */
+export function readAdjustFactorsInRange(
+  db: MarketDatabase,
+  stockCode: string,
+  startDate: string,
+  endDate: string
+): MarketFactorRow[] {
+  const rows = queryMarketRows(
+    `SELECT trade_date, qfq_factor, hfq_factor FROM adjust_factors
+     WHERE stock_code = ? AND trade_date >= ? AND trade_date <= ?
+     ORDER BY trade_date ASC`,
+    [stockCode, startDate, endDate],
+    db
+  );
+  return rows.map(row => ({
+    tradeDate: String(row[0]),
+    qfqFactor: Number(row[1]),
+    hfqFactor: Number(row[2]),
+  }));
 }
 
 /**

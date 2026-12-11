@@ -1,23 +1,23 @@
 <template>
   <div class="fund-management-view">
     <!-- Tab导航 -->
-    <div class="tab-navigation">
+    <div class="tabs">
       <button
-        class="tab-button"
+        class="tab"
         :class="{ active: activeTab === 'statistics' }"
         @click="activeTab = 'statistics'"
       >
         资金统计
       </button>
       <button
-        class="tab-button"
+        class="tab"
         :class="{ active: activeTab === 'transfers' }"
         @click="activeTab = 'transfers'"
       >
         资金明细
       </button>
       <button
-        class="tab-button"
+        class="tab"
         :class="{ active: activeTab === 'profit' }"
         @click="activeTab = 'profit'"
       >
@@ -143,44 +143,6 @@ const confirmDelete = async () => {
   display: flex;
   flex-direction: column;
   height: 100%;
-}
-
-.tab-navigation {
-  display: flex;
-  background-color: var(--bg-secondary);
-  border-bottom: 2px solid var(--border-color);
-}
-
-.tab-button {
-  padding: var(--space-3) var(--space-5);
-  margin-bottom: -2px;
-  font-family: inherit;
-  font-size: var(--font-size-sm);
-  font-weight: var(--font-weight-medium);
-  color: var(--text-secondary);
-  background: none;
-  border: none;
-  border-bottom: 2px solid transparent;
-  cursor: pointer;
-  transition: background-color 0.2s ease, color 0.2s ease;
-
-  &:hover {
-    color: var(--text-primary);
-    background-color: var(--bg-tertiary);
-  }
-
-  &.active {
-    color: var(--color-primary);
-    background-color: var(--bg-primary);
-    border-bottom-color: var(--color-primary);
-  }
-}
-
-.tab-content {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  overflow-y: auto;
 }
 
 .placeholder-content {

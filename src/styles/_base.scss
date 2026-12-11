@@ -260,6 +260,25 @@
   color: var(--text-primary);
 }
 
+// 页面标题块：主标题 + 副标题/徽标
+.title-block {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+}
+
+.page-subtitle {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+// 页面标题栏右侧操作区
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
 .empty-state {
   display: flex;
   flex: 1;
@@ -270,6 +289,55 @@
   padding: var(--space-6);
   font-size: var(--font-size-sm);
   color: var(--text-secondary);
+}
+
+// ----------------------------------------------------------------------------
+// 标签页
+//   结构：.tabs > .tab；内容区 .tab-content（需要留白时叠加 .tab-content-padded）
+// ----------------------------------------------------------------------------
+.tabs {
+  display: flex;
+  background-color: var(--bg-secondary);
+  border-bottom: 2px solid var(--border-color);
+}
+
+.tab {
+  margin-bottom: -2px;
+  padding: var(--space-3) var(--space-5);
+  font-family: inherit;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--text-secondary);
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  transition: background-color 0.2s ease, color 0.2s ease;
+
+  &:hover {
+    color: var(--text-primary);
+    background-color: var(--bg-tertiary);
+  }
+
+  &.active {
+    color: var(--color-primary);
+    background-color: var(--bg-primary);
+    border-bottom-color: var(--color-primary);
+  }
+}
+
+.tab-content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+// 内容自身不留白时使用：统一内边距与纵向间距
+.tab-content-padded {
+  gap: var(--space-4);
+  padding: var(--space-4);
 }
 
 // ----------------------------------------------------------------------------

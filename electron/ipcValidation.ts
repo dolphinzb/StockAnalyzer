@@ -14,6 +14,8 @@ import type {
   MacdConfig,
   MaConfig,
   MaLineConfig,
+  MarketKlineUpdateRequest,
+  MarketKlineUpdateScope,
   RsiConfig,
   SubIndicatorType,
 } from '../shared/types';
@@ -400,6 +402,32 @@ const appConfigValidator = v.object('config', {
   indicators: indicatorsConfigValidator,
 });
 
+/** K 线区间更新入参：scope 决定 stockCode 是否必填，并校验日期先后 */
+const marketKlineUpdateValidator: Validator<MarketKlineUpdateRequest> = (value) => {
+  const parsed = v.object('request', {
+    scope: v.enumOf('request.scope', ['market', 'stock']),
+    stockCode: v.optional(
+      v.string('request.stockCode', { minLength: 1, maxLength: 32, pattern: /^[a-zA-Z0-9]+$/ }),
+      undefined
+    ),
+    startDate: v.date('request.startDate'),
+    endDate: v.date('request.endDate'),
+  })(value) as {
+    scope: MarketKlineUpdateScope;
+    stockCode?: string;
+    startDate: string;
+    endDate: string;
+  };
+
+  if (parsed.scope === 'stock' && !parsed.stockCode) {
+    fail('request.stockCode', '单只证券更新必须指定证券代码');
+  }
+  if (parsed.startDate > parsed.endDate) {
+    fail('request.endDate', '截止日期不能早于起始日期');
+  }
+  return parsed as MarketKlineUpdateRequest;
+};
+
 const tradeInputShape: Record<string, Validator> = {
   stockCode: v.string('input.stockCode', { minLength: 1, maxLength: 32 }),
   stockName: v.string('input.stockName', { minLength: 1, maxLength: 64 }),
@@ -488,6 +516,8 @@ export const SCHEMAS = {
       adjust: v.enumOf('query.adjust', ['none', 'qfq', 'hfq']),
     }),
   ],
+  // K 线区间更新：scope 为 market 时可省略 stockCode；stock 时必填，日期先后也在此校验
+  marketKlineUpdate: [marketKlineUpdateValidator],
   // 行业同步：字段全部可选，缺省值由主进程决定；rps 上限与行情同步的 MAX_RPS 对齐
   marketIndustrySync: [
     v.object('request', {

@@ -136,11 +136,6 @@ onUnmounted(() => {
   gap: var(--space-4);
 }
 
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
-}
 
 // 日期下拉按内容宽度显示，不撑满标题栏
 .date-select {

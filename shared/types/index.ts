@@ -325,6 +325,7 @@ export const IPC_CHANNELS = {
   CONFIG_LOADED: 'config:loaded',
   INDEX_UPDATE: 'index:update',
   SECURITIES_REFRESH_PROGRESS: 'market:securities:refresh:progress',
+  MARKET_KLINE_UPDATE_PROGRESS: 'market:kline:update:progress',
 } as const;
 
 /**
@@ -1317,6 +1318,123 @@ export interface MarketKlineBar {
   changeAmount: number | null;
 }
 
+/** K 线区间更新范围：全市场在市证券 / 单只证券 */
+export type MarketKlineUpdateScope = 'market' | 'stock';
+
+/** K 线区间更新入参（日期格式 YYYY-MM-DD） */
+export interface MarketKlineUpdateRequest {
+  scope: MarketKlineUpdateScope;
+  /** scope = 'stock' 时必填 */
+  stockCode?: string;
+  startDate: string;
+  endDate: string;
+}
+
+/** 更新步骤状态 */
+export type MarketKlineUpdateStepStatus = 'pending' | 'running' | 'done' | 'failed';
+
+/** 更新步骤快照 */
+export interface MarketKlineUpdateStep {
+  id: string;
+  label: string;
+  status: MarketKlineUpdateStepStatus;
+  /** 该步骤处理的日线/周期条数 */
+  count?: number;
+  durationMs?: number;
+  error?: string;
+  /** 步骤开始时间（epoch ms），用于前端计算进行中耗时 */
+  startedAt?: number;
+  /** 附加说明，例如「已请求 3 次」 */
+  detail?: string;
+}
+
+/** 主进程上报的单步更新 */
+export type MarketKlineUpdateStepUpdate = Pick<
+  MarketKlineUpdateStep,
+  'id' | 'status' | 'count' | 'durationMs' | 'error' | 'startedAt' | 'detail'
+>;
+
+/** 更新进度阶段 */
+export type MarketKlineUpdateStage = 'running' | 'done';
+
+/** 固定步骤顺序与标签（主进程与渲染进程共用） */
+export const MARKET_KLINE_UPDATE_STEPS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'prepare', label: '准备更新范围' },
+  { id: 'download', label: '拉取日线（搜狐）' },
+  { id: 'write', label: '写入原始日线' },
+  { id: 'factors', label: '重建复权因子' },
+  { id: 'periods', label: '重建周/月线' },
+  { id: 'quality', label: '质量检查与缺口记录' },
+];
+
+/** 单只证券更新失败记录 */
+export interface MarketKlineUpdateFailure {
+  stockCode: string;
+  stockName: string | null;
+  error: string;
+}
+
+/** 更新结果 */
+export interface MarketKlineUpdateResult {
+  success: boolean;
+  error?: string;
+  scope: MarketKlineUpdateScope;
+  /** 本次更新的证券总数 */
+  totalSecurities?: number;
+  /** 已处理证券数 */
+  processed?: number;
+  successCount?: number;
+  failedCount?: number;
+  /** 写入（含 UPSERT 覆盖）的日线条数合计 */
+  barsWritten?: number;
+  /** 向数据源发起的请求次数合计 */
+  requests?: number;
+  /** 实际写入的最早交易日 */
+  firstDate?: string | null;
+  /** 实际写入的最新交易日 */
+  latestDate?: string | null;
+  /** 本次记录的质量异常条数 */
+  issueCount?: number;
+  /** 失败样例（最多保留若干条） */
+  failed?: MarketKlineUpdateFailure[];
+}
+
+/** 主进程内部更新事件：步骤变更 + 总体计数 */
+export interface MarketKlineUpdateEvent {
+  step?: MarketKlineUpdateStepUpdate;
+  total?: number;
+  processed?: number;
+  successCount?: number;
+  failedCount?: number;
+  currentStockCode?: string | null;
+  currentStockName?: string | null;
+  bars?: number;
+  requests?: number;
+  firstDate?: string | null;
+  latestDate?: string | null;
+}
+
+/** 更新进度事件负载 */
+export interface MarketKlineUpdateProgress {
+  stage: MarketKlineUpdateStage;
+  scope: MarketKlineUpdateScope;
+  /** 完整步骤快照；每次推送整体替换 */
+  steps: MarketKlineUpdateStep[];
+  total?: number;
+  processed?: number;
+  successCount?: number;
+  failedCount?: number;
+  currentStockCode?: string | null;
+  currentStockName?: string | null;
+  /** 已写入日线条数 */
+  bars?: number;
+  firstDate?: string | null;
+  latestDate?: string | null;
+  success?: boolean;
+  error?: string;
+  result?: MarketKlineUpdateResult;
+}
+
 /** 行情库管理 API（preload 暴露） */
 export interface MarketDataAPI {
   getStatus(): Promise<MarketSyncStatus>;
@@ -1334,6 +1452,10 @@ export interface MarketDataAPI {
   refreshSuspensions(): Promise<MarketSyncControlResult>;
   listSecurities(query?: SecuritiesDirectoryQuery): Promise<SecuritiesDirectoryPage>;
   queryKline(query: MarketKlineQuery): Promise<MarketKlineBar[]>;
+  /** 全市场或单只证券指定区间直接更新（不经过任务调度） */
+  updateKline(request: MarketKlineUpdateRequest): Promise<MarketKlineUpdateResult>;
+  /** 订阅 K 线更新进度事件，返回取消订阅函数 */
+  onKlineUpdateProgress(callback: (progress: MarketKlineUpdateProgress) => void): () => void;
 }
 
 /** 行业同步模式：补齐缺失 / 全量重刷 */

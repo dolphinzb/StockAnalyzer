@@ -134,12 +134,6 @@ function handleCloseKlineChart() {
 
 <style scoped lang="scss">
 // 页面骨架、按钮与空状态由全局基础类提供
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
-}
-
 .last-refresh {
   font-size: var(--font-size-sm);
   color: var(--text-secondary);

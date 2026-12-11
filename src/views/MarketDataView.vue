@@ -699,12 +699,6 @@ const hasSuspensionCovered = computed(
   min-height: 100%;
 }
 
-.title-block {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-}
-
 .state-badge {
   padding: 2px var(--space-2);
   border-radius: var(--radius-pill);
@@ -742,12 +736,6 @@ const hasSuspensionCovered = computed(
   font-size: var(--font-size-xs);
   color: var(--text-secondary);
   background-color: var(--bg-tertiary);
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
 }
 
 .updated-at {

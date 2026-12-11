@@ -7,6 +7,7 @@
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useNavigation } from '../composables/useNavigation';
 import KlineChartPanel from '../components/KlineChartPanel.vue';
+import MarketKlineUpdatePanel from '../components/MarketKlineUpdatePanel.vue';
 import type {
   KlineData,
   MarketDataAPI,
@@ -39,6 +40,9 @@ const adjustOptions: Array<{ value: MarketKlineAdjust; label: string }> = [
 ];
 
 const { marketKlineStockCode } = useNavigation();
+
+/** 页面 tab：图表查看 / 行情更新 */
+const activeTab = ref<'chart' | 'update'>('chart');
 
 const keywordInput = ref('');
 const candidates = ref<SecuritiesDirectoryItem[]>([]);
@@ -178,6 +182,13 @@ function switchAdjust(next: MarketKlineAdjust): void {
   adjust.value = next;
 }
 
+/** 单只更新完成后，若更新的是当前图表证券则重新加载 */
+function onKlineUpdated(payload: { stockCode: string }): void {
+  if (selected.value?.code === payload.stockCode) {
+    void loadKline();
+  }
+}
+
 /** 从其他页面带代码进入时，按代码解析证券名称并自动加载 */
 watch(
   marketKlineStockCode,
@@ -228,21 +239,44 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page market-kline-view">
-    <header class="page-header">
-      <div class="title-block">
-        <h1 class="page-title">K线查看</h1>
-        <span class="page-subtitle">全市场历史 K 线 · 日/周/月 · 三种复权口径</span>
-      </div>
-      <div class="header-actions">
-        <span v-if="selected" class="selected-security">{{ selected.name }}（{{ selected.code }}）</span>
-        <button v-if="selected" class="btn btn-secondary" :disabled="loading" @click="loadKline">
-          {{ loading ? '刷新中…' : '刷新' }}
-        </button>
-      </div>
-    </header>
+  <div class="market-kline-view">
+    <nav class="tabs" role="tablist">
+      <button
+        class="tab"
+        :class="{ active: activeTab === 'chart' }"
+        role="tab"
+        :aria-selected="activeTab === 'chart'"
+        @click="activeTab = 'chart'"
+      >
+        K线查看
+      </button>
+      <button
+        class="tab"
+        :class="{ active: activeTab === 'update' }"
+        role="tab"
+        :aria-selected="activeTab === 'update'"
+        @click="activeTab = 'update'"
+      >
+        行情更新
+      </button>
+    </nav>
 
-    <section class="toolbar">
+    <div v-show="activeTab === 'chart'" class="tab-content tab-content-padded">
+      <header class="page-header">
+        <div class="title-block">
+          <span class="page-subtitle">全市场历史 K 线 · 日/周/月 · 三种复权口径</span>
+        </div>
+        <div class="header-actions">
+          <span v-if="selected" class="selected-security">
+            {{ selected.name }}（{{ selected.code }}）
+          </span>
+          <button v-if="selected" class="btn btn-secondary" :disabled="loading" @click="loadKline">
+            {{ loading ? '刷新中…' : '刷新' }}
+          </button>
+        </div>
+      </header>
+
+      <section class="toolbar">
       <div class="search-block">
         <label class="filter-field filter-keyword">
           <span class="filter-label">证券</span>
@@ -324,7 +358,18 @@ onBeforeUnmount(() => {
       />
     </div>
 
-    <div v-if="hasChart && !isEmpty && !error" class="chart-hint">滚轮缩放 | 拖动平移</div>
+    <div v-if="hasChart && !isEmpty && !error" class="chart-hint">
+      滚轮缩放 | 拖动平移
+    </div>
+    </div>
+
+    <div v-show="activeTab === 'update'" class="tab-content tab-content-padded">
+      <MarketKlineUpdatePanel
+        :selected-code="selected?.code ?? ''"
+        :selected-name="selected?.name ?? ''"
+        @updated="onKlineUpdated"
+      />
+    </div>
   </div>
 </template>
 
@@ -332,8 +377,6 @@ onBeforeUnmount(() => {
 .market-kline-view {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
-  min-height: 0;
   height: 100%;
 }
 

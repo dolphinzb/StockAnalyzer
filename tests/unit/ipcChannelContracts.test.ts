@@ -102,6 +102,13 @@ const cases: ChannelCase[] = [
     badArgs: [{ pageSize: 500 }],
     goodArgs: [{ keyword: '银行', exchange: 'SZ', status: 'active', page: 1, pageSize: 50 }],
   },
+  {
+    channel: 'market:kline:update',
+    schema: SCHEMAS.marketKlineUpdate,
+    // scope = stock 时缺少 stockCode
+    badArgs: [{ scope: 'stock', startDate: '2024-01-01', endDate: '2024-12-31' }],
+    goodArgs: [{ scope: 'market', startDate: '2024-01-01', endDate: '2024-12-31' }],
+  },
 ];
 
 function invokeFor(testCase: ChannelCase, handler: IpcHandler) {
@@ -134,6 +141,51 @@ describe('已接入校验的通道契约', () => {
     const invoke = invokeFor(testCase, handler as IpcHandler);
 
     expect(invoke(...testCase.goodArgs)).toBe('business-ran');
+    expect(handler).toHaveBeenCalledOnce();
+  });
+});
+
+describe('K 线区间更新入参校验', () => {
+  it('拒绝倒置的日期区间', () => {
+    const handler = vi.fn(() => 'business-ran');
+    const invoke = invokeFor(
+      {
+        channel: 'market:kline:update',
+        schema: SCHEMAS.marketKlineUpdate,
+        badArgs: [],
+        goodArgs: [],
+      },
+      handler as IpcHandler
+    );
+
+    const result = invoke({
+      scope: 'market',
+      startDate: '2024-12-31',
+      endDate: '2024-01-01',
+    }) as Record<string, unknown>;
+    expect(result).toMatchObject({
+      success: false,
+      code: 'INVALID_INPUT',
+      channel: 'market:kline:update',
+    });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('接受带证券代码的单只更新', () => {
+    const handler = vi.fn(() => 'business-ran');
+    const invoke = invokeFor(
+      {
+        channel: 'market:kline:update',
+        schema: SCHEMAS.marketKlineUpdate,
+        badArgs: [],
+        goodArgs: [],
+      },
+      handler as IpcHandler
+    );
+
+    expect(
+      invoke({ scope: 'stock', stockCode: '600519', startDate: '2024-01-01', endDate: '2024-12-31' })
+    ).toBe('business-ran');
     expect(handler).toHaveBeenCalledOnce();
   });
 });

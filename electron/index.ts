@@ -10,6 +10,11 @@ import type {
   KlinePeriod,
   MarketKlineBar,
   MarketKlineQuery,
+  MarketKlineUpdateEvent,
+  MarketKlineUpdateProgress,
+  MarketKlineUpdateRequest,
+  MarketKlineUpdateResult,
+  MarketKlineUpdateStep,
   PatternSimilarityRequest,
   SecuritiesDirectoryPage,
   SecuritiesDirectoryQuery,
@@ -18,7 +23,7 @@ import type {
   SecuritiesRefreshStepUpdate,
   SecuritiesRefreshStage,
 } from '../shared/types';
-import { SECURITIES_REFRESH_STEPS } from '../shared/types';
+import { MARKET_KLINE_UPDATE_STEPS, SECURITIES_REFRESH_STEPS } from '../shared/types';
 import { IPC_CHANNELS } from '../shared/types';
 import {
   addStock,
@@ -1165,6 +1170,126 @@ handleValidated(
     } catch (error) {
       log.error('IPC market:kline:query error:', error instanceof Error ? error.message : String(error));
       throw error;
+    }
+  }
+);
+
+/** K 线区间更新是否正在进行（进程内保护，防止重复点击并发写） */
+let klineUpdating = false;
+
+/** 全市场或单只证券指定区间直接更新：不创建任务、不改同步状态 */
+handleValidated(
+  'market:kline:update',
+  SCHEMAS.marketKlineUpdate,
+  async (event, request: MarketKlineUpdateRequest): Promise<MarketKlineUpdateResult> => {
+    if (klineUpdating) {
+      return {
+        success: false,
+        scope: request.scope,
+        error: 'K 线更新正在进行中，请等待完成后再试',
+      };
+    }
+    if (getMarketSyncService().isRunning()) {
+      return {
+        success: false,
+        scope: request.scope,
+        error: '行情库同步正在进行，请稍后再试',
+      };
+    }
+    klineUpdating = true;
+
+    const sender = (
+      event as { sender?: { send?: (channel: string, payload: unknown) => void } } | null
+    )?.sender;
+    const send = (progress: MarketKlineUpdateProgress): void => {
+      sender?.send?.(IPC_CHANNELS.MARKET_KLINE_UPDATE_PROGRESS, progress);
+    };
+
+    let steps: MarketKlineUpdateStep[] = MARKET_KLINE_UPDATE_STEPS.map(({ id, label }) => ({
+      id,
+      label,
+      status: 'pending',
+    }));
+    const resetSteps = (): void => {
+      steps = MARKET_KLINE_UPDATE_STEPS.map(({ id, label }) => ({
+        id,
+        label,
+        status: 'pending',
+      }));
+    };
+    const snapshot = (): MarketKlineUpdateStep[] => steps.map(step => ({ ...step }));
+
+    const counters: {
+      total?: number;
+      processed?: number;
+      successCount?: number;
+      failedCount?: number;
+      currentStockCode?: string | null;
+      currentStockName?: string | null;
+      bars?: number;
+      firstDate?: string | null;
+      latestDate?: string | null;
+    } = {};
+    let lastStockCode: string | null = null;
+
+    const applyEvent = (payload: MarketKlineUpdateEvent): void => {
+      if (payload.currentStockCode && payload.currentStockCode !== lastStockCode) {
+        lastStockCode = payload.currentStockCode;
+        resetSteps();
+      }
+      const stepUpdate = payload.step;
+      if (stepUpdate) {
+        const index = steps.findIndex(step => step.id === stepUpdate.id);
+        if (index >= 0) {
+          steps[index] = { ...steps[index], ...stepUpdate };
+        }
+      }
+      if (payload.total !== undefined) counters.total = payload.total;
+      if (payload.processed !== undefined) counters.processed = payload.processed;
+      if (payload.successCount !== undefined) counters.successCount = payload.successCount;
+      if (payload.failedCount !== undefined) counters.failedCount = payload.failedCount;
+      if (payload.currentStockCode !== undefined) {
+        counters.currentStockCode = payload.currentStockCode;
+      }
+      if (payload.currentStockName !== undefined) {
+        counters.currentStockName = payload.currentStockName;
+      }
+      if (payload.bars !== undefined) counters.bars = payload.bars;
+      if (payload.firstDate !== undefined) counters.firstDate = payload.firstDate;
+      if (payload.latestDate !== undefined) counters.latestDate = payload.latestDate;
+      send({ stage: 'running', scope: request.scope, steps: snapshot(), ...counters });
+    };
+
+    send({ stage: 'running', scope: request.scope, steps: snapshot() });
+    try {
+      const result = await getMarketSyncService().updateKlineRange(request, applyEvent);
+      send({
+        stage: 'done',
+        scope: request.scope,
+        steps: snapshot(),
+        ...counters,
+        bars: result.barsWritten,
+        firstDate: result.firstDate,
+        latestDate: result.latestDate,
+        success: result.success,
+        error: result.error,
+        result,
+      });
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.error('IPC market:kline:update error:', message);
+      send({
+        stage: 'done',
+        scope: request.scope,
+        steps: snapshot(),
+        ...counters,
+        success: false,
+        error: message,
+      });
+      return { success: false, scope: request.scope, error: message };
+    } finally {
+      klineUpdating = false;
     }
   }
 );

@@ -32,6 +32,7 @@ import {
 } from '../../electron/services/marketRepository';
 import type { GapNavigator } from '../../electron/services/marketGapNavigator';
 import type { MarketKlineItem, MarketSdkLike } from '../../electron/services/marketSdkClient';
+import { invalidateTradingCalendarCache } from '../../electron/services/tradingCalendarCache';
 
 const CALENDAR = [
   '2024-01-02',
@@ -53,6 +54,7 @@ let service: MarketSyncService | null = null;
 
 beforeEach(() => {
   db = openMarketDatabase(':memory:', true);
+  invalidateTradingCalendarCache();
   replaceTradingCalendar(db, CALENDAR, 'test');
 });
 

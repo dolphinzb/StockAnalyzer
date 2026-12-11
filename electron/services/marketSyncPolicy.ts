@@ -319,7 +319,7 @@ export type { MarketDataKind };
 export const MARKET_TASK_CODE = '__MARKET__';
 
 /** 市场级任务类型（不绑定具体股票） */
-export const MARKET_LEVEL_KINDS: readonly MarketDataKind[] = ['active_codes', 'delisted_codes', 'calendar'];
+export const MARKET_LEVEL_KINDS: readonly MarketDataKind[] = ['active_codes', 'delisted_codes'];
 
 /**
  * 股票级日线任务类型

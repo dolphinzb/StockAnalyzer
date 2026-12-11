@@ -71,6 +71,10 @@ import {
 import type { MarketKlineItem, MarketSdkLike } from '../../electron/services/marketSdkClient';
 import type { MarketSuspensionService } from '../../electron/services/marketSuspensionService';
 import type { MarketHttpFetch } from '../../electron/services/marketUniverseService';
+import {
+  getTradingCalendarCached,
+  invalidateTradingCalendarCache,
+} from '../../electron/services/tradingCalendarCache';
 import * as marketRepositoryModule from '../../electron/services/marketRepository';
 
 /** 固定日历 */
@@ -91,6 +95,7 @@ const sleep = async (ms: number): Promise<void> => {
 beforeEach(() => {
   db = openMarketDatabase(':memory:', true);
   clock = BASE_TIME;
+  invalidateTradingCalendarCache();
 });
 
 afterEach(() => {
@@ -883,7 +888,8 @@ describe('同步策略原语', () => {
 });
 
 describe('全量回填', () => {
-  it('首次启动先同步证券池/日历，再幂等生成任务并完成回填', async () => {
+  it('首次启动先同步证券池，再幂等生成任务并完成回填', async () => {
+    replaceTradingCalendar(db, CALENDAR, 'test');
     const fake = makeSdk({ names: { '600519': '贵州茅台', '000001': '平安银行' } });
     service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
 
@@ -895,9 +901,9 @@ describe('全量回填', () => {
 
     const status = service.getStatus();
     expect(status.state).toBe('completed');
-    // 3 个市场级任务 + 2 只证券 × 1 个日线任务
-    expect(status.total).toBe(5);
-    expect(status.success).toBe(5);
+    // 2 个市场级任务 + 2 只证券 × 1 个日线任务
+    expect(status.total).toBe(4);
+    expect(status.success).toBe(4);
     expect(status.failed).toBe(0);
 
     // 原始日线：2 只证券 × 6 个交易日
@@ -947,7 +953,7 @@ describe('全量回填', () => {
     // 重复点击开始：不重复生成任务，也不重复下载
     await service.start();
     await waitFor(() => !service?.isRunning());
-    expect(countTasks(db).total).toBe(5);
+    expect(countTasks(db).total).toBe(4);
     expect(fake.requests).toHaveLength(2);
   });
 
@@ -964,6 +970,7 @@ describe('全量回填', () => {
   });
 
   it('连续失败 3 次自动重试后置为 failed 且不再排期', async () => {
+    replaceTradingCalendar(db, CALENDAR, 'test');
     const fake = makeSdk({ codes: ['600519'], failAllKlines: true });
     service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
 
@@ -1038,6 +1045,7 @@ describe('全量回填', () => {
   });
 
   it('全量运行中拒绝增量更新', async () => {
+    replaceTradingCalendar(db, CALENDAR, 'test');
     const fake = makeSdk({ blockKlines: true });
     service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
 
@@ -1964,6 +1972,7 @@ describe('刷新证券池', () => {
   });
 
   it('全量回填运行期间拒绝刷新证券池', async () => {
+    replaceTradingCalendar(db, CALENDAR, 'test');
     const fake = makeSdk({ blockKlines: true });
     service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
 
@@ -2061,5 +2070,84 @@ describe('日历读取', () => {
         queryMarketValue<number>("SELECT COUNT(*) FROM adjust_factors WHERE stock_code = '600519'", [], db)
       )
     ).toBe(2);
+  });
+});
+
+describe('手动更新交易日历', () => {
+  it('写入条数、缓存失效、不创建任务、不改控制状态', async () => {
+    replaceTradingCalendar(db, ['2026-11-24'], 'test');
+    expect(getTradingCalendarCached(db)).toEqual(['2026-11-24']);
+
+    const fake = makeSdk();
+    let calendarCalls = 0;
+    const sdk: MarketSdkLike = {
+      ...fake.sdk,
+      async getTradingCalendar() {
+        calendarCalls += 1;
+        return ['2026-11-24', '2026-11-25'];
+      },
+    };
+    setMarketMeta({ sync_control_state: 'idle', sync_mode: 'full' }, db);
+    service = createMarketSyncService({ db, sdk, fetchText, now, sleep });
+
+    const result = await service.refreshCalendar();
+    expect(result).toEqual({ success: true, written: 2 });
+    expect(calendarCalls).toBe(1);
+    expect(getTradingCalendarCached(db)).toEqual(['2026-11-24', '2026-11-25']);
+    expect(countTasks(db).total).toBe(0);
+    expect(getMarketMeta('sync_control_state', db)).toBe('idle');
+    expect(getMarketMeta('sync_mode', db)).toBe('full');
+    expect(service.isRunning()).toBe(false);
+  });
+
+  it('数据源失败时保留原有日历', async () => {
+    replaceTradingCalendar(db, ['2026-11-24'], 'test');
+    const fake = makeSdk();
+    const sdk: MarketSdkLike = {
+      ...fake.sdk,
+      async getTradingCalendar() {
+        throw new Error('模拟日历源故障');
+      },
+    };
+    service = createMarketSyncService({ db, sdk, fetchText, now, sleep });
+
+    const result = await service.refreshCalendar();
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('模拟日历源故障');
+    expect(listTradingCalendar(db)).toEqual(['2026-11-24']);
+    expect(countTasks(db).total).toBe(0);
+  });
+
+  it('全量回填不执行日历任务且不修改日历表', async () => {
+    replaceTradingCalendar(db, CALENDAR, 'test');
+    const fake = makeSdk({ names: { '600519': '贵州茅台', '000001': '平安银行' } });
+    let calendarCalls = 0;
+    const sdk: MarketSdkLike = {
+      ...fake.sdk,
+      async getTradingCalendar() {
+        calendarCalls += 1;
+        return [...CALENDAR, '2026-11-25'];
+      },
+    };
+    service = createMarketSyncService({ db, sdk, fetchText, now, sleep });
+
+    const result = await service.start();
+    expect(result.success).toBe(true);
+    await waitFor(() => !service?.isRunning());
+
+    expect(getTask(db, buildTaskKey(null, 'calendar'))).toBeNull();
+    expect(calendarCalls).toBe(0);
+    expect(listTradingCalendar(db)).toEqual(CALENDAR);
+    expect(countTasks(db).total).toBe(4);
+  });
+
+  it('日历为空时全量回填提示先更新交易日历', async () => {
+    const fake = makeSdk();
+    service = createMarketSyncService({ db, sdk: fake.sdk, fetchText, now, sleep });
+
+    const result = await service.start();
+    expect(result).toEqual({ success: false, error: '交易日历为空，请先更新交易日历' });
+    expect(fake.requests).toHaveLength(0);
+    expect(countTasks(db).total).toBe(0);
   });
 });

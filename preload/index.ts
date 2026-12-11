@@ -308,6 +308,7 @@ const klineAPI: KlineAPI = {
 // 行情库同步 API（全市场行情库 market_data.db 的控制面）
 const marketDataAPI: MarketDataAPI = {
   getStatus: () => ipcRenderer.invoke('market:sync:status'),
+  refreshCalendar: () => ipcRenderer.invoke('market:calendar:refresh'),
   getPendingTasks: () => ipcRenderer.invoke('market:sync:pending-tasks'),
   startFullBackfill: () => ipcRenderer.invoke('market:sync:start'),
   refreshUniverse: () => ipcRenderer.invoke('market:sync:refresh-universe'),

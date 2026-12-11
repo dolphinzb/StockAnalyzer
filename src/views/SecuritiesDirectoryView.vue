@@ -55,6 +55,7 @@ const loading = ref(false);
 const error = ref<string | null>(null);
 const saveError = ref<string | null>(null);
 const hasLoaded = ref(false);
+const calendarUpdating = ref(false);
 
 let requestSeq = 0;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -298,6 +299,30 @@ function goToMarketData(): void {
   navigate('market-data');
 }
 
+async function updateCalendar(): Promise<void> {
+  if (calendarUpdating.value) {
+    return;
+  }
+  const api = window.marketDataAPI;
+  if (!api) {
+    showToast('行情库 API 不可用，请重启应用', 'error');
+    return;
+  }
+  calendarUpdating.value = true;
+  try {
+    const result = await api.refreshCalendar();
+    if (!result.success) {
+      showToast(result.error ?? '更新交易日历失败', 'error');
+      return;
+    }
+    showToast(`交易日历更新完成：写入 ${result.written ?? 0} 个交易日`, 'success');
+  } catch (caught) {
+    showToast(caught instanceof Error ? caught.message : String(caught), 'error');
+  } finally {
+    calendarUpdating.value = false;
+  }
+}
+
 onMounted(() => {
   void loadPage();
   elapsedTimer = setInterval(() => {
@@ -326,6 +351,13 @@ onUnmounted(() => {
       </div>
       <div class="header-actions">
         <span v-if="hasLoaded && !error" class="result-count">共 {{ total }} 只证券</span>
+        <button
+          class="btn btn-secondary"
+          :disabled="calendarUpdating || updateDisabled"
+          @click="updateCalendar"
+        >
+          {{ calendarUpdating ? '更新中…' : '更新交易日历' }}
+        </button>
         <button class="btn btn-primary" :disabled="updateDisabled" @click="updateSecurities">
           {{ refreshSession?.running ? '更新中…' : '更新股票列表' }}
         </button>

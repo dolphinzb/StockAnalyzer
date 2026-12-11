@@ -14,6 +14,7 @@
 import log from 'electron-log';
 import { getMarketDb, exportMarketSnapshot, getMarketMeta, setMarketMeta, type MarketDatabase } from '../marketDatabase';
 import type {
+  MarketCalendarRefreshResult,
   MarketDataKind,
   MarketFailedTask,
   MarketKlineUpdateEvent,
@@ -49,7 +50,6 @@ import {
   listFailedTasks,
   listSecurities,
   listStalledRawDailyTasks,
-  listTradingCalendar,
   markPendingDailyTasksSuccessExcept,
   markTaskRetry,
   markTaskSuccess,
@@ -123,7 +123,6 @@ import {
   type SohuBatchTaskInput,
 } from './marketSyncPolicy';
 import {
-  CALENDAR_SOURCE,
   syncSecuritiesUniverse,
   syncTradingCalendar,
   type MarketHttpFetch,
@@ -139,6 +138,10 @@ import {
   type SuspensionSnapshotView,
 } from './marketSuspensionService';
 import { createEastmoneySuspensionProvider } from './marketSuspensionProvider';
+import {
+  getTradingCalendarCached,
+  invalidateTradingCalendarCache,
+} from './tradingCalendarCache';
 import {
   buildSuspensionIntervals,
   isTailCovered,
@@ -235,8 +238,10 @@ export interface MarketSyncService {
   getStatus(): MarketSyncStatus;
   /** 真实待补任务明细（与 incrementalTaskCount 同口径） */
   getPendingTasks(): MarketPendingTaskItem[];
-  /** 全量回填：首次先完成证券池/日历，再幂等生成日线任务；已有任务时恢复调度 */
+  /** 全量回填：首次先完成证券池，再幂等生成日线任务；已有任务时恢复调度 */
   start(): Promise<MarketSyncControlResult>;
+  /** 直接更新交易日历：不创建任务、不写控制状态、不启动调度器 */
+  refreshCalendar(): Promise<MarketCalendarRefreshResult>;
   /** 手动增量补跑：从各任务 last_success_date 的下一交易日补到最新交易日 */
   incremental(): Promise<MarketSyncControlResult>;
   /** 刷新证券池：只重跑 active_codes / delisted_codes，并补建新证券日线任务 */
@@ -596,7 +601,6 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   let limiter: RateLimiter | null = null;
   let current: { taskKey: string | null; stockCode: string | null } | null = null;
   let lastError: string | null = null;
-  let calendarCache: string[] | null = null;
   /** 本次增量 run 的批量日线缓存；全量回填与跨 run 均不使用 */
   const runDailyBarCache = new Map<string, DailyBarRow[]>();
 
@@ -649,12 +653,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     setMarketMeta(entries, db);
   };
 
-  const getCalendar = (): string[] => {
-    if (calendarCache === null) {
-      calendarCache = listTradingCalendar(db);
-    }
-    return calendarCache;
-  };
+  const getCalendar = (): string[] => getTradingCalendarCached(db);
 
   /** 读取停复牌快照；服务未注入时返回不可用状态 */
   const getSuspensionSnapshot = (latestTradeDate: string): SuspensionSnapshotView =>
@@ -1609,13 +1608,8 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   /** 执行市场级任务 */
   const runMarketTask = async (kind: MarketDataKind): Promise<void> => {
     if (kind === 'calendar') {
-      const written = await syncTradingCalendar(db, {
-        fetchText: limitedFetch,
-        sdk: limitedSdk(),
-        now,
-      });
-      calendarCache = null;
-      log.info(`交易日历任务完成: ${written} 个交易日（来源 ${CALENDAR_SOURCE}）`);
+      // 历史遗留的日历任务行不再同步日历，直接放行以免阻塞回填
+      log.info('跳过历史交易日历任务：日历改由「更新交易日历」入口维护');
       return;
     }
     const scope: UniverseScope = kind === 'active_codes' ? 'active' : 'delisted';
@@ -2175,7 +2169,10 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     }
     current = { taskKey: task.taskKey, stockCode: task.stockCode };
     try {
-      if ((MARKET_LEVEL_KINDS as readonly string[]).includes(task.dataKind)) {
+      if (
+        (MARKET_LEVEL_KINDS as readonly string[]).includes(task.dataKind) ||
+        task.dataKind === 'calendar'
+      ) {
         await runMarketTask(task.dataKind);
         markTaskSuccess(db, task.taskKey, localTodayIso(now()), nowSec());
       } else {
@@ -2280,8 +2277,11 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       });
   };
 
-  /** 首次全量：先跑证券池/日历，再幂等生成日线任务 */
+  /** 首次全量：先跑证券池，再幂等生成日线任务；日历需由用户提前手动更新 */
   const bootstrapFullBackfill = async (): Promise<MarketSyncControlResult> => {
+    if (getCalendar().length === 0) {
+      return { success: false, error: '交易日历为空，请先更新交易日历' };
+    }
     insertPendingTasks(db, marketLevelTasks(), nowSec());
 
     for (const kind of MARKET_LEVEL_KINDS) {
@@ -2306,10 +2306,6 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     if (countSecurities(db) === 0) {
       return { success: false, error: '证券池同步失败：未获取到任何证券，请检查网络或稍后重试' };
     }
-    if (listTradingCalendar(db).length === 0) {
-      return { success: false, error: '交易日历同步失败：请检查网络或稍后重试' };
-    }
-
     const securityCount = countSecurities(db);
     const inserted = ensureDailyTasksForAllSecurities();
     log.info(`全量回填任务已生成: 新增 ${inserted} 个（证券 ${securityCount} 只，每只 1 个日线任务）`);
@@ -2527,7 +2523,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         runDailyBarCache.clear();
         const latest = getLatestTradeDate();
         if (!latest) {
-          return { success: false, error: '交易日历为空，请先执行全量回填' };
+          return { success: false, error: '交易日历为空，请先更新交易日历' };
         }
 
         // 增量前做一次有界刷新；失败不阻断行情下载，缺失统计会保守回退。
@@ -2630,6 +2626,22 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       }
     },
 
+    async refreshCalendar(): Promise<MarketCalendarRefreshResult> {
+      try {
+        const written = await syncTradingCalendar(db, {
+          fetchText: limitedFetch,
+          sdk: limitedSdk(),
+          now,
+        });
+        invalidateTradingCalendarCache();
+        return { success: true, written };
+      } catch (error) {
+        const message = describeSyncError(error);
+        log.error(`交易日历更新失败: ${message}`);
+        return { success: false, error: message };
+      }
+    },
+
     async refreshSecuritiesDirect(
       onStep?: (step: SecuritiesRefreshStepUpdate) => void
     ): Promise<SecuritiesRefreshResult> {
@@ -2673,7 +2685,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         }
         const calendar = getCalendar();
         if (calendar.length === 0) {
-          throw new Error('交易日历为空，请先执行全量回填');
+          throw new Error('交易日历为空，请先更新交易日历');
         }
         const latest = latestTradingDay(calendar, localTodayIso(now()));
         if (!latest) {
@@ -2881,7 +2893,6 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
 
     recover(): void {
       const reset = resetInterruptedTasks(db, nowSec());
-      calendarCache = null;
       summaryCache = null;
       current = null;
       lastError = null;

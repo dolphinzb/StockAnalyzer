@@ -10,12 +10,10 @@
 
 import log from 'electron-log';
 import { getMarketDb } from '../marketDatabase';
-import { listTradingCalendar } from './marketRepository';
-
-/** 应用层交易日历缓存（同一本地日复用，避免每次判定都查库） */
-let calendarCache: string[] | null = null;
-/** 缓存对应的本地日期（YYYYMMDD） */
-let calendarCacheDate = '';
+import {
+  getTradingCalendarCached,
+  invalidateTradingCalendarCache,
+} from './tradingCalendarCache';
 
 /**
  * 本地时区日期转 YYYYMMDD
@@ -32,25 +30,6 @@ export function localDateYmd(date: Date = new Date()): string {
  */
 function toYmd(date: string): string {
   return date.replace(/-/g, '');
-}
-
-/**
- * 读取交易日历（应用层同日复用缓存；空结果不缓存，便于同步完成后即时生效）
- * @throws 行情库不可用时向上抛出，由调用方决定回退规则
- */
-function getTradingCalendarCached(): string[] {
-  const cacheKey = localDateYmd();
-  if (calendarCacheDate === cacheKey && calendarCache !== null) {
-    return calendarCache;
-  }
-
-  const calendar = listTradingCalendar(getMarketDb());
-  if (calendar.length === 0) {
-    return calendar;
-  }
-  calendarCache = calendar;
-  calendarCacheDate = cacheKey;
-  return calendar;
 }
 
 /**
@@ -75,7 +54,7 @@ export async function isTradingDay(): Promise<boolean> {
   const today = localDateYmd();
 
   try {
-    const calendar = getTradingCalendarCached();
+    const calendar = getTradingCalendarCached(getMarketDb());
     const iso = `${today.slice(0, 4)}-${today.slice(4, 6)}-${today.slice(6, 8)}`;
     const isOpen = calendar.includes(iso);
 
@@ -103,7 +82,7 @@ export async function getLastTradingDay(today: Date = new Date()): Promise<strin
   const todayYmd = localDateYmd(today);
 
   try {
-    const calendar = getTradingCalendarCached();
+    const calendar = getTradingCalendarCached(getMarketDb());
     if (calendar.length === 0) {
       log.warn('交易日历为空，回退为排除周末规则计算最近交易日');
       return lastWeekdayYmd(today);
@@ -133,8 +112,7 @@ export async function getLastTradingDay(today: Date = new Date()): Promise<strin
   }
 }
 
-/** 清空交易日历缓存（交易日历同步完成后可调用，或测试注入） */
+/** 清空交易日历缓存（兼容既有调用点；统一失效入口的别名） */
 export function resetTradingCalendarCache(): void {
-  calendarCache = null;
-  calendarCacheDate = '';
+  invalidateTradingCalendarCache();
 }

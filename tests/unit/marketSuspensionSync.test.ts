@@ -29,6 +29,7 @@ import { createMarketSyncService, type MarketSyncService } from '../../electron/
 import type { MarketSuspensionService } from '../../electron/services/marketSuspensionService';
 import type { MarketSdkLike } from '../../electron/services/marketSdkClient';
 import type { MarketHttpFetch } from '../../electron/services/marketUniverseService';
+import { invalidateTradingCalendarCache } from '../../electron/services/tradingCalendarCache';
 import { buildTaskKey } from '../../electron/services/marketSyncPolicy';
 
 const CALENDAR = [
@@ -132,6 +133,7 @@ function seed(lastSuccessDate: string): void {
 beforeEach(() => {
   db = openMarketDatabase(':memory:', true);
   clock = BASE_TIME;
+  invalidateTradingCalendarCache();
 });
 
 afterEach(() => {

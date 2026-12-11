@@ -2,11 +2,11 @@
 
 **Capability**: securities-directory-ui  
 **Status**: Active  
-**Last Updated**: 2026-12-10
+**Last Updated**: 2026-12-11
 
 ## Purpose
 
-本规格定义「股票列表」页面（`SecuritiesDirectoryView.vue`）的入口位置、名录字段展示、搜索与筛选交互、分页、三种差异化空态、从名录加入自选与跳转 K 线查看的路径，以及该页面不发起实时行情请求的边界。页面只使用本地 `securities` 名录，不触发行情库同步。
+本规格定义「股票列表」页面（`SecuritiesDirectoryView.vue`）的入口位置、名录字段展示、搜索与筛选交互、分页、三种差异化空态、从名录加入自选与跳转 K 线查看的路径，以及该页面不发起实时行情请求的边界。页面名录只使用本地 `securities` 数据，不触发行情库同步任务；交易日历由独立入口维护。
 ## Requirements
 ### Requirement: 系统提供独立的股票列表页面入口
 
@@ -173,6 +173,26 @@
 #### Scenario: 仅打开页面或操作筛选
 - **WHEN** 用户打开股票列表页、输入关键字、切换筛选或翻页
 - **THEN** 系统只查询本地名录，不调用 `market:securities:refresh` 或任何同步通道
+
+### Requirement: 页面提供更新交易日历操作
+
+系统 SHALL 在股票列表页头部提供「更新交易日历」按钮，与「更新股票列表」并列。点击后 MUST 调用一次 `market:calendar:refresh`，直接下载并更新交易日历；该操作 MUST NOT 调用 `market:sync:start`、`market:sync:refresh-universe`、`market:sync:incremental` 或任何任务调度通道，MUST NOT 重新查询证券名录。更新期间按钮 MUST 禁用并显示更新中，重复点击 MUST NOT 发起第二次请求。结束后 SHALL 显示写入条数或错误，按钮恢复可用。
+
+#### Scenario: 点击更新交易日历
+- **WHEN** 用户点击「更新交易日历」
+- **THEN** 系统调用一次 `market:calendar:refresh`，不调用任何行情库同步任务通道
+
+#### Scenario: 更新期间重复点击
+- **WHEN** 交易日历更新尚未结束
+- **THEN** 按钮处于禁用状态，页面不发起第二次请求
+
+#### Scenario: 更新完成
+- **WHEN** `market:calendar:refresh` 返回成功
+- **THEN** 页面显示写入条数，名录表格不重新查询
+
+#### Scenario: 更新失败
+- **WHEN** `market:calendar:refresh` 返回失败
+- **THEN** 页面显示可读错误，按钮恢复可用
 
 ### Requirement: 更新股票列表时显示不可关闭的进度弹出层
 页面 SHALL 在点击「更新股票列表」后显示进度弹出层。更新进行中弹出层 MUST NOT 提供关闭按钮，MUST NOT 因点击遮罩或 ESC 关闭；遮层 MUST NOT 拦截侧边栏导航，用户 SHALL 能切换到其它页面。弹出层 SHALL 显示当前阶段、行业阶段的已处理数与总数、进度条与已用时间。

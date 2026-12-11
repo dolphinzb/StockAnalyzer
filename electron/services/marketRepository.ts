@@ -310,12 +310,19 @@ export function saveSecurities(
   }, db);
 }
 
-/** 读取全部证券（可选仅在市） */
+/** 读取全部证券（可选仅在市或仅退市） */
 export function listSecurities(
   db: MarketDatabase,
-  options: { activeOnly?: boolean } = {}
+  options: { activeOnly?: boolean; delistedOnly?: boolean } = {}
 ): MarketSecurityRow[] {
-  const where = options.activeOnly ? 'WHERE is_active = 1' : '';
+  if (options.activeOnly && options.delistedOnly) {
+    throw new Error('activeOnly 与 delistedOnly 不能同时为 true');
+  }
+  const where = options.activeOnly
+    ? 'WHERE is_active = 1'
+    : options.delistedOnly
+      ? 'WHERE is_active = 0'
+      : '';
   const rows = queryMarketRows(
     `SELECT code, exchange, name, type, industry, list_date, delist_date, is_active, code_source
      FROM securities ${where} ORDER BY code`,

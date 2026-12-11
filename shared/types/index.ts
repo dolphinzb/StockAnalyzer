@@ -1326,14 +1326,19 @@ export interface MarketKlineBar {
   changeAmount: number | null;
 }
 
-/** K 线区间更新范围：全市场在市证券 / 单只证券 */
+/** K 线区间更新范围：全市场 / 单只证券 */
 export type MarketKlineUpdateScope = 'market' | 'stock';
+
+/** 全市场更新覆盖的证券状态：在市 / 退市 */
+export type MarketKlineUpdateUniverse = 'active' | 'delisted';
 
 /** K 线区间更新入参（日期格式 YYYY-MM-DD） */
 export interface MarketKlineUpdateRequest {
   scope: MarketKlineUpdateScope;
   /** scope = 'stock' 时必填 */
   stockCode?: string;
+  /** 仅 scope = 'market' 生效，缺省按 'active' 处理 */
+  universe?: MarketKlineUpdateUniverse;
   startDate: string;
   endDate: string;
 }

@@ -2696,6 +2696,9 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           throw new Error('起始日期不能晚于最新交易日');
         }
 
+        const universe = request.universe ?? 'active';
+        const universeLabel = universe === 'delisted' ? '退市' : '在市';
+
         let targets: MarketSecurityRow[];
         if (request.scope === 'stock') {
           const code = request.stockCode ?? '';
@@ -2704,16 +2707,17 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
             throw new Error(`证券不存在: ${code}`);
           }
           targets = [security];
+        } else if (universe === 'delisted') {
+          targets = listSecurities(db, { delistedOnly: true });
         } else {
-          // 全市场只覆盖在市证券，退市股走单只范围
           targets = listSecurities(db, { activeOnly: true });
         }
         if (targets.length === 0) {
-          throw new Error('没有可更新的在市证券');
+          throw new Error(`没有可更新的${universeLabel}证券`);
         }
         result.totalSecurities = targets.length;
         reporter.done('prepare', {
-          detail: `${request.startDate} ~ ${endDate}，共 ${targets.length} 只`,
+          detail: `${request.startDate} ~ ${endDate}，共 ${targets.length} 只${universeLabel}证券`,
         });
 
         // 批量缓存只服务本次更新；IPC 层已保证不与行情库调度并发

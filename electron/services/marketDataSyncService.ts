@@ -67,7 +67,6 @@ import {
   resetFailedTasks,
   resetInterruptedTasks,
   resetTasksForStocks,
-  revertSuspensionCoveredPendingTasks,
   setTasksPending,
   summarizeIncrementalTasks,
   upsertAdjustFactors,
@@ -2868,27 +2867,8 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       return suspension.getStatus(latest ?? undefined);
     },
 
-    async refreshSuspensions(): Promise<MarketSyncControlResult> {
-      const result = await suspension.refresh();
-      if (!result.success || schedulerPromise !== null || readState() !== 'idle') {
-        return result;
-      }
-
-      const latest = getLatestTradeDate();
-      if (latest === null || suspension.getStatus(latest).dataState !== 'ok') {
-        return result;
-      }
-
-      const reverted = revertSuspensionCoveredPendingTasks(
-        db,
-        getIncrementalSummary(latest).suspensionCoveredTaskKeys,
-        nowSec()
-      );
-      if (reverted > 0) {
-        summaryCache = null;
-        log.info(`停牌刷新后回退误置 pending: ${reverted} 个`);
-      }
-      return result;
+    refreshSuspensions(): Promise<MarketSyncControlResult> {
+      return suspension.refresh();
     },
 
     recover(): void {

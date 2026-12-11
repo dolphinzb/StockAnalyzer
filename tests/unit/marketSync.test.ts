@@ -1756,7 +1756,7 @@ describe('真实待补任务明细', () => {
   });
 });
 
-describe('停牌刷新后回退误置 pending', () => {
+describe('停复牌刷新不修改任务状态', () => {
   const openEvent: SuspensionEventRow = {
     stockCode: '600519',
     suspendDate: '2026-11-10',
@@ -1769,7 +1769,7 @@ describe('停牌刷新后回退误置 pending', () => {
     updatedAt: 1,
   };
 
-  function seedMisplacedPending(): void {
+  function seedPendingTasks(): void {
     seedIncrementalDb({ '600519': '2026-11-09', '000001': '2026-11-24' });
     setTasksPending(
       db,
@@ -1782,22 +1782,22 @@ describe('停牌刷新后回退误置 pending', () => {
     service = createMarketSyncService({ db, sdk: makeSdk().sdk, fetchText, now, sleep, suspension });
   }
 
-  it('刷新成功后只回退停牌覆盖的 pending 且保留断点', async () => {
-    seedMisplacedPending();
+  it('刷新成功不改任务状态与断点', async () => {
+    seedPendingTasks();
     createServiceWithSuspension(suspensionOf([openEvent], 'ok'));
 
     const result = await service!.refreshSuspensions();
 
     expect(result.success).toBe(true);
     expect(getTask(db, buildTaskKey('600519', 'raw_daily'))).toMatchObject({
-      status: 'success',
+      status: 'pending',
       lastSuccessDate: '2026-11-09',
     });
     expect(getTask(db, buildTaskKey('000001', 'raw_daily'))?.status).toBe('pending');
   });
 
-  it('刷新失败时不回退', async () => {
-    seedMisplacedPending();
+  it('刷新失败不改任务状态', async () => {
+    seedPendingTasks();
     const suspension = suspensionOf([openEvent], 'ok');
     vi.mocked(suspension.refresh).mockResolvedValueOnce({ success: false, error: '刷新失败' });
     createServiceWithSuspension(suspension);
@@ -1805,10 +1805,11 @@ describe('停牌刷新后回退误置 pending', () => {
     await service!.refreshSuspensions();
 
     expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.status).toBe('pending');
+    expect(getTask(db, buildTaskKey('000001', 'raw_daily'))?.status).toBe('pending');
   });
 
-  it('刷新后数据非 ok 时不回退', async () => {
-    seedMisplacedPending();
+  it('数据非 ok 不改任务状态', async () => {
+    seedPendingTasks();
     createServiceWithSuspension(suspensionOf([openEvent], 'stale'));
 
     await service!.refreshSuspensions();
@@ -1816,8 +1817,8 @@ describe('停牌刷新后回退误置 pending', () => {
     expect(getTask(db, buildTaskKey('600519', 'raw_daily'))?.status).toBe('pending');
   });
 
-  it('同步运行中跳过回退', async () => {
-    seedMisplacedPending();
+  it('同步运行中刷新不改任务状态', async () => {
+    seedPendingTasks();
     setMarketMeta({ sync_control_state: 'running' }, db);
     createServiceWithSuspension(suspensionOf([openEvent], 'ok'));
 

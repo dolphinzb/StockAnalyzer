@@ -631,24 +631,24 @@
 - **WHEN** 停复牌数据状态为 `stale` 或 `unavailable`，某任务命中断点停滞条件
 - **THEN** 系统仍把该任务置为 `pending`，不做停牌覆盖剔除
 
-### Requirement: 停牌数据刷新成功后回退误置的 pending 任务
+### Requirement: 停复牌刷新不修改任务状态
 
-系统 SHALL 在停复牌数据刷新成功且数据状态为 `ok` 后，将当前为 `pending`、且缺失尾部已被已确认停牌区间完全覆盖的日线任务恢复为 `success`。系统 MUST 保持 `last_success_date` 不变，MUST NOT 修改其它 pending 任务，MUST NOT 启动同步调度。若同步控制状态不是 `idle` 或调度器正在运行，系统 MUST NOT 执行该回退。
+系统 SHALL 保证 `market:suspension:refresh` 只维护停复牌数据与刷新元数据。无论刷新成功或失败，系统 MUST NOT 修改 `sync_state` 表中的任何任务记录，MUST NOT 启动调度器、排队任务或触发行情下载。已有由其它路径产生的 `pending / success / failed` 任务状态 MUST 保持不变。
 
-#### Scenario: 停牌数据刷新后回退误置 pending
+#### Scenario: 刷新成功不改任务状态
 
-- **WHEN** 启动时因停牌数据为 `stale`，某停牌覆盖任务被自愈置为 `pending`，随后停牌刷新成功且数据状态为 `ok`
-- **THEN** 该任务恢复为 `success` 且 `last_success_date` 不变，其它 pending 任务保持不变
+- **WHEN** `sync_state` 中存在 `pending` 任务，且停复牌数据刷新成功、数据状态为 `ok`
+- **THEN** 所有任务状态与断点保持不变，系统只更新停复牌事件与刷新元数据
 
-#### Scenario: 刷新失败不回退
+#### Scenario: 刷新失败不改任务状态
 
-- **WHEN** 停复牌数据刷新失败或刷新后数据状态不是 `ok`
-- **THEN** 系统不执行任何任务状态回退
+- **WHEN** 停复牌数据刷新失败或数据状态不是 `ok`
+- **THEN** 系统只记录刷新错误元数据，不修改任何任务状态
 
-#### Scenario: 同步运行中跳过回退
+#### Scenario: 同步运行中刷新不改任务状态
 
-- **WHEN** 停复牌数据刷新成功，但同步控制状态不是 `idle` 或调度器正在运行
-- **THEN** 系统跳过回退，不修改任何任务状态
+- **WHEN** 同步控制状态为 `running` 或调度器正在运行时调用停复牌刷新
+- **THEN** 系统按既有 single-flight 语义完成数据刷新，不修改任务状态、不干扰正在运行的同步
 
 ### Requirement: 被停牌覆盖误推进的断点可自动修复
 

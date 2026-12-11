@@ -26,7 +26,6 @@ import type {
   MarketDataKind,
   MarketPendingTaskItem,
   MarketSyncState,
-  SuspensionDataState,
 } from '../../shared/types';
 import Modal from '../components/Modal.vue';
 import { useMarketDataSync } from '../composables/useMarketDataSync';
@@ -39,11 +38,9 @@ defineOptions({
 
 const {
   status,
-  suspensionStatus,
   loading,
   actionPending,
   loadError,
-  suspensionError,
   pendingTasks,
   pendingTasksLoading,
   pendingTasksError,
@@ -53,7 +50,6 @@ const {
   refreshUniverse,
   runIncremental,
   retryFailed,
-  refreshSuspensions,
 } = useMarketDataSync();
 
 const {
@@ -100,27 +96,6 @@ onUnmounted(() => {
 });
 
 const showIncrementalConfirm = ref(false);
-const showSuspensionModal = ref(false);
-const suspensionRefreshing = ref(false);
-
-/** 打开弹窗时顺便刷新一次停复牌数据，但不阻塞页面状态轮询 */
-async function openSuspensionModal(): Promise<void> {
-  showSuspensionModal.value = true;
-  await reloadSuspensions();
-}
-
-/** 弹窗内手动刷新停复牌数据 */
-async function reloadSuspensions(): Promise<void> {
-  if (suspensionRefreshing.value) {
-    return;
-  }
-  suspensionRefreshing.value = true;
-  try {
-    await refreshSuspensions();
-  } finally {
-    suspensionRefreshing.value = false;
-  }
-}
 
 const showPendingTasksModal = ref(false);
 const pendingPage = ref(1);
@@ -236,21 +211,6 @@ function taskLabel(taskKey: string | null): string {
 /** 控制状态徽章样式 */
 const stateClass = computed(() => `state-${state.value}`);
 
-/** 停复牌数据状态标签 */
-const SUSPENSION_STATE_LABELS: Record<SuspensionDataState, string> = {
-  ok: '已同步',
-  stale: '已过期',
-  unavailable: '不可用',
-};
-
-const suspensionState = computed<SuspensionDataState>(
-  () => suspensionStatus.value?.dataState ?? status.value?.suspensionDataState ?? 'unavailable'
-);
-
-const suspensionUpdatedAt = computed(
-  () => suspensionStatus.value?.updatedAt ?? status.value?.suspensionDataUpdatedAt ?? null
-);
-
 const hasSuspensionCovered = computed(
   () => (status.value?.suspensionCoveredTaskCount ?? 0) > 0
 );
@@ -275,9 +235,6 @@ const hasSuspensionCovered = computed(
     </header>
 
     <p v-if="loadError" class="alert alert-danger">{{ loadError }}</p>
-    <p v-if="suspensionError" class="alert alert-warning">
-      停复牌数据刷新失败：{{ suspensionError }}
-    </p>
 
     <section class="stat-grid">
       <div class="stat-card">
@@ -351,19 +308,6 @@ const hasSuspensionCovered = computed(
       <div class="action-card">
         <div class="action-card-header">
           <h2>增量更新</h2>
-          <button
-            type="button"
-            class="text-link"
-            :class="{ 'text-link-warning': suspensionState !== 'ok' }"
-            :title="
-              suspensionState === 'ok'
-                ? '查看当日停复牌'
-                : `停复牌数据${SUSPENSION_STATE_LABELS[suspensionState]}`
-            "
-            @click="openSuspensionModal"
-          >
-            当日停复牌
-          </button>
         </div>
         <dl class="incremental-info">
           <div>
@@ -513,108 +457,6 @@ const hasSuspensionCovered = computed(
       <template #footer>
         <button class="btn btn-secondary" @click="showIncrementalConfirm = false">尚未刷新</button>
         <button class="btn btn-primary" @click="confirmIncremental">我已刷新</button>
-      </template>
-    </Modal>
-
-    <Modal
-      v-model="showSuspensionModal"
-      title="当日停复牌"
-      width="90%"
-      max-width="920px"
-      :close-on-overlay-click="true"
-    >
-      <div class="suspension-modal">
-        <div class="suspension-meta">
-          <span>数据日期：{{ suspensionStatus?.latestTradeDate ?? status?.latestTradeDate ?? '—' }}</span>
-          <span>数据状态：{{ SUSPENSION_STATE_LABELS[suspensionState] }}</span>
-          <span>最近同步：{{ formatDateTime(suspensionUpdatedAt) }}</span>
-        </div>
-
-        <p v-if="suspensionError" class="alert alert-warning">
-          停复牌数据刷新失败：{{ suspensionError }}
-        </p>
-        <p v-if="suspensionState !== 'ok'" class="alert alert-warning">
-          停复牌数据{{ SUSPENSION_STATE_LABELS[suspensionState] }}，当前缺失统计已回退到保守口径，停牌股可能暂时计入真实缺口。
-        </p>
-
-        <div class="suspension-summary">
-          <div class="stat-card">
-            <span class="stat-label">当日停牌</span>
-            <strong class="stat-value">{{ suspensionStatus?.suspendedCount ?? status?.suspendedCount ?? 0 }}</strong>
-          </div>
-          <div class="stat-card">
-            <span class="stat-label">当日新增停牌</span>
-            <strong class="stat-value">{{ suspensionStatus?.newlySuspendedCount ?? status?.newlySuspendedCount ?? 0 }}</strong>
-          </div>
-          <div class="stat-card">
-            <span class="stat-label">当日复牌</span>
-            <strong class="stat-value stat-success">{{ suspensionStatus?.resumedCount ?? status?.resumedCount ?? 0 }}</strong>
-          </div>
-          <div class="stat-card">
-            <span class="stat-label">停牌覆盖任务</span>
-            <strong class="stat-value">{{ status?.suspensionCoveredTaskCount ?? 0 }}</strong>
-          </div>
-        </div>
-
-        <div class="suspension-block">
-          <h3>停牌清单</h3>
-          <div v-if="(suspensionStatus?.suspended?.length ?? 0) > 0" class="table-scroll">
-            <table class="failed-table">
-              <thead>
-                <tr>
-                  <th>股票代码</th>
-                  <th>名称</th>
-                  <th>停牌时间</th>
-                  <th>预计复牌</th>
-                  <th>停牌原因</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="item in suspensionStatus?.suspended ?? []" :key="`${item.stockCode}:${item.suspendDate}`">
-                  <td>{{ item.stockCode }}</td>
-                  <td>{{ item.stockName }}</td>
-                  <td>{{ item.suspendDate }}</td>
-                  <td>{{ item.expectedResumeDate ?? '—' }}</td>
-                  <td>{{ item.reason ?? '—' }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p v-else class="empty">当日无停牌股票</p>
-        </div>
-
-        <div class="suspension-block">
-          <h3>复牌清单</h3>
-          <div v-if="(suspensionStatus?.resumed?.length ?? 0) > 0" class="table-scroll">
-            <table class="failed-table">
-              <thead>
-                <tr>
-                  <th>股票代码</th>
-                  <th>名称</th>
-                  <th>停牌时间</th>
-                  <th>实际复牌</th>
-                  <th>停牌原因</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="item in suspensionStatus?.resumed ?? []" :key="`${item.stockCode}:${item.suspendDate}`">
-                  <td>{{ item.stockCode }}</td>
-                  <td>{{ item.stockName }}</td>
-                  <td>{{ item.suspendDate }}</td>
-                  <td>{{ item.actualResumeDate ?? '—' }}</td>
-                  <td>{{ item.reason ?? '—' }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p v-else class="empty">当日无复牌股票</p>
-        </div>
-      </div>
-      <template #footer>
-        <button class="btn btn-secondary" @click="showSuspensionModal = false">关闭</button>
-        <button class="btn btn-primary" :disabled="suspensionRefreshing" @click="reloadSuspensions">
-          {{ suspensionRefreshing ? '刷新中…' : '刷新停复牌数据' }}
-        </button>
       </template>
     </Modal>
 
@@ -872,29 +714,6 @@ const hasSuspensionCovered = computed(
   gap: var(--space-3);
 }
 
-.text-link {
-  padding: 0;
-  font-size: var(--font-size-xs);
-  color: var(--color-primary);
-  background: none;
-  border: none;
-  cursor: pointer;
-
-  &:hover {
-    text-decoration: underline;
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--color-primary);
-    outline-offset: 2px;
-    border-radius: var(--radius-sm);
-  }
-
-  &.text-link-warning {
-    color: var(--color-danger-dark);
-  }
-}
-
 .task-count-link {
   padding: 0;
   font: inherit;
@@ -989,35 +808,12 @@ const hasSuspensionCovered = computed(
   color: var(--text-tertiary);
 }
 
-.suspension-modal {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-
 .suspension-meta {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2) var(--space-4);
   font-size: var(--font-size-xs);
   color: var(--text-secondary);
-}
-
-.suspension-summary {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-3);
-}
-
-.suspension-block {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-
-  h3 {
-    margin: 0;
-    font-size: var(--font-size-md);
-  }
 }
 
 .table-scroll {
@@ -1063,15 +859,10 @@ const hasSuspensionCovered = computed(
   .action-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-
-  .suspension-summary {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 
 @media (max-width: 720px) {
-  .stat-grid,
-  .suspension-summary {
+  .stat-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

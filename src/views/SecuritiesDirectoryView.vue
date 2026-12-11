@@ -18,12 +18,14 @@ import { useWatchlistStore } from '../stores/watchlist';
 import type { AddStockInput } from '../types';
 import type {
   MarketDataAPI,
+  MarketSuspensionStatus,
   SecuritiesDirectoryItem,
   SecuritiesExchangeFilter,
   SecuritiesRefreshStep,
   SecuritiesRefreshStepStatus,
   SecuritiesStatusFilter,
   SecuritiesTypeFilter,
+  SuspensionDataState,
 } from '../../shared/types';
 
 defineOptions({
@@ -323,6 +325,77 @@ async function updateCalendar(): Promise<void> {
   }
 }
 
+const showSuspensionModal = ref(false);
+const suspensionStatus = ref<MarketSuspensionStatus | null>(null);
+const suspensionError = ref<string | null>(null);
+const suspensionRefreshing = ref(false);
+
+const SUSPENSION_STATE_LABELS: Record<SuspensionDataState, string> = {
+  ok: '已同步',
+  stale: '已过期',
+  unavailable: '不可用',
+};
+
+const suspensionState = computed<SuspensionDataState>(
+  () => suspensionStatus.value?.dataState ?? 'unavailable'
+);
+const suspensionUpdatedAt = computed(() => suspensionStatus.value?.updatedAt ?? null);
+
+/** ISO 时间 → 本地可读时间 */
+function formatDateTime(value: string | null): string {
+  if (!value) {
+    return '—';
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  const pad = (part: number): string => String(part).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+async function loadSuspensionStatus(): Promise<void> {
+  const api = window.marketDataAPI;
+  if (!api) {
+    return;
+  }
+  try {
+    suspensionStatus.value = await api.getSuspensionStatus();
+  } catch (caught) {
+    suspensionError.value = caught instanceof Error ? caught.message : String(caught);
+  }
+}
+
+/** 直接刷新停复牌数据，不经过任务调度；single-flight 由前端状态与后端共同保证 */
+async function reloadSuspensions(): Promise<void> {
+  if (suspensionRefreshing.value) {
+    return;
+  }
+  const api = window.marketDataAPI;
+  if (!api) {
+    showToast('行情库 API 不可用，请重启应用', 'error');
+    return;
+  }
+  suspensionRefreshing.value = true;
+  try {
+    const result = await api.refreshSuspensions();
+    suspensionError.value = result.success ? null : result.error ?? '刷新停复牌数据失败';
+  } catch (caught) {
+    suspensionError.value = caught instanceof Error ? caught.message : String(caught);
+  } finally {
+    suspensionRefreshing.value = false;
+    await loadSuspensionStatus();
+  }
+}
+
+async function openSuspensionModal(): Promise<void> {
+  showSuspensionModal.value = true;
+  suspensionError.value = null;
+  await reloadSuspensions();
+}
+
 onMounted(() => {
   void loadPage();
   elapsedTimer = setInterval(() => {
@@ -351,6 +424,19 @@ onUnmounted(() => {
       </div>
       <div class="header-actions">
         <span v-if="hasLoaded && !error" class="result-count">共 {{ total }} 只证券</span>
+        <button
+          type="button"
+          class="text-link"
+          :class="{ 'text-link-warning': suspensionState !== 'ok' }"
+          :title="
+            suspensionState === 'ok'
+              ? '查看当日停复牌'
+              : `停复牌数据${SUSPENSION_STATE_LABELS[suspensionState]}`
+          "
+          @click="openSuspensionModal"
+        >
+          当日停复牌
+        </button>
         <button
           class="btn btn-secondary"
           :disabled="calendarUpdating || updateDisabled"
@@ -575,6 +661,104 @@ onUnmounted(() => {
       </template>
     </Modal>
 
+    <Modal
+      v-model="showSuspensionModal"
+      title="当日停复牌"
+      width="90%"
+      max-width="920px"
+      :close-on-overlay-click="true"
+    >
+      <div class="suspension-modal">
+        <div class="suspension-meta">
+          <span>数据日期：{{ suspensionStatus?.latestTradeDate ?? '—' }}</span>
+          <span>数据状态：{{ SUSPENSION_STATE_LABELS[suspensionState] }}</span>
+          <span>最近同步：{{ formatDateTime(suspensionUpdatedAt) }}</span>
+        </div>
+
+        <p v-if="suspensionError" class="alert alert-warning">
+          停复牌数据刷新失败：{{ suspensionError }}
+        </p>
+        <p v-if="suspensionState !== 'ok'" class="alert alert-warning">
+          停复牌数据{{ SUSPENSION_STATE_LABELS[suspensionState] }}，请点击「刷新停复牌数据」更新后再查看。
+        </p>
+
+        <div class="suspension-summary">
+          <div class="stat-card">
+            <span class="stat-label">当日停牌</span>
+            <strong class="stat-value">{{ suspensionStatus?.suspendedCount ?? 0 }}</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">当日新增停牌</span>
+            <strong class="stat-value">{{ suspensionStatus?.newlySuspendedCount ?? 0 }}</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">当日复牌</span>
+            <strong class="stat-value stat-success">{{ suspensionStatus?.resumedCount ?? 0 }}</strong>
+          </div>
+        </div>
+
+        <div class="suspension-block">
+          <h3>停牌清单</h3>
+          <div v-if="(suspensionStatus?.suspended?.length ?? 0) > 0" class="table-scroll">
+            <table class="failed-table">
+              <thead>
+                <tr>
+                  <th>股票代码</th>
+                  <th>名称</th>
+                  <th>停牌时间</th>
+                  <th>预计复牌</th>
+                  <th>停牌原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in suspensionStatus?.suspended ?? []" :key="`${item.stockCode}:${item.suspendDate}`">
+                  <td>{{ item.stockCode }}</td>
+                  <td>{{ item.stockName }}</td>
+                  <td>{{ item.suspendDate }}</td>
+                  <td>{{ item.expectedResumeDate ?? '—' }}</td>
+                  <td>{{ item.reason ?? '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else class="empty">当日无停牌股票</p>
+        </div>
+
+        <div class="suspension-block">
+          <h3>复牌清单</h3>
+          <div v-if="(suspensionStatus?.resumed?.length ?? 0) > 0" class="table-scroll">
+            <table class="failed-table">
+              <thead>
+                <tr>
+                  <th>股票代码</th>
+                  <th>名称</th>
+                  <th>停牌时间</th>
+                  <th>实际复牌</th>
+                  <th>停牌原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in suspensionStatus?.resumed ?? []" :key="`${item.stockCode}:${item.suspendDate}`">
+                  <td>{{ item.stockCode }}</td>
+                  <td>{{ item.stockName }}</td>
+                  <td>{{ item.suspendDate }}</td>
+                  <td>{{ item.actualResumeDate ?? '—' }}</td>
+                  <td>{{ item.reason ?? '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else class="empty">当日无复牌股票</p>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn btn-secondary" @click="showSuspensionModal = false">关闭</button>
+        <button class="btn btn-primary" :disabled="suspensionRefreshing" @click="reloadSuspensions">
+          {{ suspensionRefreshing ? '刷新中…' : '刷新停复牌数据' }}
+        </button>
+      </template>
+    </Modal>
+
     <StockEditor
       v-if="editorVisible"
       :stock-id="null"
@@ -644,6 +828,12 @@ onUnmounted(() => {
     color: var(--color-danger-dark);
     background-color: var(--bg-danger-subtle);
     border: 1px solid var(--color-danger);
+  }
+
+  &.alert-warning {
+    color: var(--color-warning-dark, var(--text-primary));
+    background-color: var(--bg-warning-subtle, var(--bg-tertiary));
+    border: 1px solid var(--color-warning, var(--border-color));
   }
 }
 
@@ -889,6 +1079,123 @@ onUnmounted(() => {
   }
   50% {
     opacity: 0.35;
+  }
+}
+
+.text-link {
+  padding: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-primary);
+  background: none;
+  border: none;
+  cursor: pointer;
+
+  &:hover {
+    text-decoration: underline;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+    border-radius: var(--radius-sm);
+  }
+
+  &.text-link-warning {
+    color: var(--color-danger-dark);
+  }
+}
+
+.suspension-modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.suspension-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.suspension-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.suspension-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+
+  h3 {
+    margin: 0;
+    font-size: var(--font-size-md);
+  }
+}
+
+.stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+}
+
+.stat-label {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.stat-value {
+  font-size: var(--font-size-2xl);
+  line-height: 1.1;
+
+  &.stat-success {
+    color: var(--color-success);
+  }
+}
+
+.table-scroll {
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--border-color-light);
+  border-radius: var(--radius-md);
+}
+
+.failed-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-xs);
+
+  th,
+  td {
+    padding: var(--space-2);
+    text-align: left;
+    border-bottom: 1px solid var(--border-color-light);
+    vertical-align: top;
+  }
+
+  th {
+    color: var(--text-secondary);
+    font-weight: 500;
+    background-color: var(--bg-tertiary);
+  }
+}
+
+.table-scroll .failed-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+@media (max-width: 720px) {
+  .suspension-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 </style>

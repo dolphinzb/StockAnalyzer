@@ -2,7 +2,7 @@
 
 **Capability**: market-data-sync  
 **Status**: Active  
-**Last Updated**: 2026-12-09
+**Last Updated**: 2026-12-11
 
 ## Purpose
 
@@ -30,11 +30,15 @@
 
 ### Requirement: 全量回填由用户显式启动并幂等生成任务
 
-系统 SHALL 仅在用户调用 `market:sync:start` 时启动全量回填。系统 MUST NOT 在首次启动时自动创建全量任务或自动发起下载。启动时系统 SHALL 先确保证券池与交易日历任务完成，再为每只证券幂等生成一个日线任务；重复调用 MUST NOT 生成重复任务。系统 MUST NOT 生成按复权类型拆分的 `qfq_daily / hfq_daily` 任务。
+系统 SHALL 仅在用户调用 `market:sync:start` 时启动全量回填。系统 MUST NOT 在首次启动时自动创建全量任务或自动发起下载。启动时系统 SHALL 先确保证券池任务完成，且交易日历已由用户通过 `market:calendar:refresh` 手动更新（非空）；系统 MUST NOT 创建或执行 `calendar` 任务，MUST NOT 修改 `trading_calendar`。随后系统 SHALL 为每只证券幂等生成一个日线任务；重复调用 MUST NOT 生成重复任务。系统 MUST NOT 生成按复权类型拆分的 `qfq_daily / hfq_daily` 任务。若交易日历为空，系统 MUST 拒绝启动并返回提示用户先更新交易日历的错误。
 
 #### Scenario: 首次点击开始
-- **WHEN** `sync_state` 中无回填任务，用户调用 `market:sync:start`
-- **THEN** 系统先创建并执行 `active_codes / delisted_codes / calendar`，再为全部证券各生成一个日线任务
+- **WHEN** `sync_state` 中无回填任务且交易日历非空，用户调用 `market:sync:start`
+- **THEN** 系统只创建并执行 `active_codes / delisted_codes`，不执行 `calendar`，再为全部证券各生成一个日线任务
+
+#### Scenario: 交易日历为空
+- **WHEN** 交易日历为空且用户调用 `market:sync:start`
+- **THEN** 系统拒绝启动并返回「请先更新交易日历」类提示，不创建日线任务
 
 #### Scenario: 重复点击开始
 - **WHEN** 已有任务，用户再次调用 `market:sync:start`
@@ -627,24 +631,24 @@
 - **WHEN** 停复牌数据状态为 `stale` 或 `unavailable`，某任务命中断点停滞条件
 - **THEN** 系统仍把该任务置为 `pending`，不做停牌覆盖剔除
 
-### Requirement: 停牌数据刷新成功后回退误置的 pending 任务
+### Requirement: 停复牌刷新不修改任务状态
 
-系统 SHALL 在停复牌数据刷新成功且数据状态为 `ok` 后，将当前为 `pending`、且缺失尾部已被已确认停牌区间完全覆盖的日线任务恢复为 `success`。系统 MUST 保持 `last_success_date` 不变，MUST NOT 修改其它 pending 任务，MUST NOT 启动同步调度。若同步控制状态不是 `idle` 或调度器正在运行，系统 MUST NOT 执行该回退。
+系统 SHALL 保证 `market:suspension:refresh` 只维护停复牌数据与刷新元数据。无论刷新成功或失败，系统 MUST NOT 修改 `sync_state` 表中的任何任务记录，MUST NOT 启动调度器、排队任务或触发行情下载。已有由其它路径产生的 `pending / success / failed` 任务状态 MUST 保持不变。
 
-#### Scenario: 停牌数据刷新后回退误置 pending
+#### Scenario: 刷新成功不改任务状态
 
-- **WHEN** 启动时因停牌数据为 `stale`，某停牌覆盖任务被自愈置为 `pending`，随后停牌刷新成功且数据状态为 `ok`
-- **THEN** 该任务恢复为 `success` 且 `last_success_date` 不变，其它 pending 任务保持不变
+- **WHEN** `sync_state` 中存在 `pending` 任务，且停复牌数据刷新成功、数据状态为 `ok`
+- **THEN** 所有任务状态与断点保持不变，系统只更新停复牌事件与刷新元数据
 
-#### Scenario: 刷新失败不回退
+#### Scenario: 刷新失败不改任务状态
 
-- **WHEN** 停复牌数据刷新失败或刷新后数据状态不是 `ok`
-- **THEN** 系统不执行任何任务状态回退
+- **WHEN** 停复牌数据刷新失败或数据状态不是 `ok`
+- **THEN** 系统只记录刷新错误元数据，不修改任何任务状态
 
-#### Scenario: 同步运行中跳过回退
+#### Scenario: 同步运行中刷新不改任务状态
 
-- **WHEN** 停复牌数据刷新成功，但同步控制状态不是 `idle` 或调度器正在运行
-- **THEN** 系统跳过回退，不修改任何任务状态
+- **WHEN** 同步控制状态为 `running` 或调度器正在运行时调用停复牌刷新
+- **THEN** 系统按既有 single-flight 语义完成数据刷新，不修改任务状态、不干扰正在运行的同步
 
 ### Requirement: 被停牌覆盖误推进的断点可自动修复
 

@@ -304,6 +304,42 @@ describe('全市场 K 线查询入参校验', () => {
   });
 });
 
+describe('K 线区间更新入参校验', () => {
+  const base = { scope: 'market', startDate: '2024-01-01', endDate: '2024-01-31' };
+
+  it('缺省 universe 补 active', () => {
+    const [request] = validateArgs('market:kline:update', SCHEMAS.marketKlineUpdate, [
+      base,
+    ]) as [{ universe: string }];
+    expect(request.universe).toBe('active');
+  });
+
+  it('接受 delisted 与 active', () => {
+    for (const universe of ['active', 'delisted']) {
+      const [request] = validateArgs('market:kline:update', SCHEMAS.marketKlineUpdate, [
+        { ...base, universe },
+      ]) as [{ universe: string }];
+      expect(request.universe).toBe(universe);
+    }
+  });
+
+  it('拒绝非法 universe', () => {
+    expect(() =>
+      validateArgs('market:kline:update', SCHEMAS.marketKlineUpdate, [
+        { ...base, universe: 'all' },
+      ])
+    ).toThrow(/request\.universe/);
+  });
+
+  it('单只范围仍要求 stockCode', () => {
+    expect(() =>
+      validateArgs('market:kline:update', SCHEMAS.marketKlineUpdate, [
+        { ...base, scope: 'stock' },
+      ])
+    ).toThrow(/request\.stockCode/);
+  });
+});
+
 describe('行业同步入参校验', () => {
   it('缺省字段回落到默认值', () => {
     const [checked] = validateArgs('market:industry:sync', SCHEMAS.marketIndustrySync, [

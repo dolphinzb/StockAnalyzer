@@ -16,6 +16,7 @@ import type {
   MaLineConfig,
   MarketKlineUpdateRequest,
   MarketKlineUpdateScope,
+  MarketKlineUpdateUniverse,
   RsiConfig,
   SubIndicatorType,
 } from '../shared/types';
@@ -402,7 +403,7 @@ const appConfigValidator = v.object('config', {
   indicators: indicatorsConfigValidator,
 });
 
-/** K 线区间更新入参：scope 决定 stockCode 是否必填，并校验日期先后 */
+/** K 线区间更新入参：scope 决定 stockCode 是否必填，universe 决定全市场范围，并校验日期先后 */
 const marketKlineUpdateValidator: Validator<MarketKlineUpdateRequest> = (value) => {
   const parsed = v.object('request', {
     scope: v.enumOf('request.scope', ['market', 'stock']),
@@ -410,11 +411,16 @@ const marketKlineUpdateValidator: Validator<MarketKlineUpdateRequest> = (value) 
       v.string('request.stockCode', { minLength: 1, maxLength: 32, pattern: /^[a-zA-Z0-9]+$/ }),
       undefined
     ),
+    universe: v.optional(
+      v.enumOf('request.universe', ['active', 'delisted']),
+      'active' as MarketKlineUpdateUniverse
+    ),
     startDate: v.date('request.startDate'),
     endDate: v.date('request.endDate'),
   })(value) as {
     scope: MarketKlineUpdateScope;
     stockCode?: string;
+    universe: MarketKlineUpdateUniverse;
     startDate: string;
     endDate: string;
   };
@@ -487,6 +493,7 @@ export const SCHEMAS = {
   ],
   klineGetTradeRecords: [v.string('stockCode', { minLength: 1, maxLength: 32 })],
   // 行情库同步控制通道均为无入参命令，参数由主进程内部决定
+  marketCalendarRefresh: [],
   marketSyncStatus: [],
   marketSyncPendingTasks: [],
   marketSyncStart: [],

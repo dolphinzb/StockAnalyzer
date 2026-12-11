@@ -1052,6 +1052,17 @@ function emptyMarketSuspensionStatus(): import('../shared/types').MarketSuspensi
   };
 }
 
+handleValidated('market:calendar:refresh', SCHEMAS.marketCalendarRefresh, async () => {
+  log.info('IPC: market:calendar:refresh');
+  try {
+    return await getMarketSyncService().refreshCalendar();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log.error('IPC market:calendar:refresh error:', message);
+    return { success: false, error: message };
+  }
+});
+
 handleValidated('market:sync:status', SCHEMAS.marketSyncStatus, () => {
   log.debug('IPC: market:sync:status');
   try {

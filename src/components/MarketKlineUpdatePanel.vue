@@ -2,18 +2,24 @@
 /**
  * K 线行情更新面板
  *
- * 直接调用 market:kline:update（不经过任务调度），支持全市场在市证券或单只证券。
+ * 直接调用 market:kline:update（不经过任务调度），支持全市场在市/退市证券或单只证券。
  * 单只更新很快，只显示更新中与结果；全市场显示总体进度与当前阶段，均不展开 6 步清单。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   MARKET_KLINE_UPDATE_STEPS,
   type MarketDataAPI,
   type MarketKlineUpdateProgress,
   type MarketKlineUpdateResult,
   type MarketKlineUpdateScope,
+  type MarketKlineUpdateUniverse,
   type SecuritiesDirectoryItem,
 } from '../../shared/types';
+import {
+  buildMarketKlineSearchQuery,
+  buildMarketKlineUpdateRequest,
+  shouldSyncPanelSelection,
+} from '../utils/marketKlineUpdatePanel';
 
 defineOptions({
   name: 'MarketKlineUpdatePanel',
@@ -42,11 +48,18 @@ declare global {
 }
 
 const scope = ref<MarketKlineUpdateScope>('stock');
+const universe = ref<MarketKlineUpdateUniverse>('active');
 const keywordInput = ref(props.selectedName || props.selectedCode);
 const candidates = ref<SecuritiesDirectoryItem[]>([]);
 const showCandidates = ref(false);
 const selectedCode = ref(props.selectedCode);
 const selectedName = ref(props.selectedName);
+const resultUniverse = ref<MarketKlineUpdateUniverse>('active');
+
+const universeLabel = computed(() => (universe.value === 'delisted' ? '退市证券' : '在市证券'));
+const resultUniverseLabel = computed(() =>
+  resultUniverse.value === 'delisted' ? '退市证券' : '在市证券'
+);
 
 function toIsoDate(date: Date): string {
   const pad = (value: number): string => String(value).padStart(2, '0');
@@ -140,7 +153,7 @@ async function searchSecurities(keyword: string): Promise<void> {
   }
   const seq = ++searchSeq;
   try {
-    const page = await api.listSecurities({ keyword, status: 'active', page: 1, pageSize: 20 });
+    const page = await api.listSecurities(buildMarketKlineSearchQuery(keyword));
     if (seq !== searchSeq) {
       return;
     }
@@ -162,6 +175,21 @@ function selectSecurity(item: SecuritiesDirectoryItem): void {
   candidates.value = [];
   showCandidates.value = false;
 }
+
+/** 图表 tab 选中证券变化时同步到面板，空选中不覆盖用户当前输入 */
+watch(
+  () => [props.selectedCode, props.selectedName] as const,
+  ([code, name]) => {
+    if (!shouldSyncPanelSelection(selectedCode.value, selectedName.value, code, name)) {
+      return;
+    }
+    selectedCode.value = code;
+    selectedName.value = name;
+    keywordInput.value = name || code;
+    candidates.value = [];
+    showCandidates.value = false;
+  }
+);
 
 function applyProgress(next: MarketKlineUpdateProgress): void {
   if (!running.value) {
@@ -205,6 +233,7 @@ async function startUpdate(): Promise<void> {
 
   error.value = null;
   result.value = null;
+  resultUniverse.value = universe.value;
   running.value = true;
   sessionStartAt = Date.now();
   progress.value = {
@@ -225,12 +254,15 @@ async function startUpdate(): Promise<void> {
   startElapsedTimer();
 
   try {
-    const updateResult = await api.updateKline({
-      scope: scope.value,
-      stockCode: scope.value === 'stock' ? selectedCode.value : undefined,
-      startDate: startDate.value,
-      endDate: endDate.value,
-    });
+    const updateResult = await api.updateKline(
+      buildMarketKlineUpdateRequest({
+        scope: scope.value,
+        universe: universe.value,
+        selectedCode: selectedCode.value,
+        startDate: startDate.value,
+        endDate: endDate.value,
+      })
+    );
     result.value = updateResult;
     if (!updateResult.success) {
       error.value = updateResult.error ?? '更新失败';
@@ -280,7 +312,6 @@ onBeforeUnmount(() => {
       >
         全市场
       </button>
-      <span v-if="scope === 'market'" class="scope-hint">仅更新在市证券，退市股请用单只更新</span>
     </div>
 
     <div class="form-row">
@@ -306,7 +337,32 @@ onBeforeUnmount(() => {
           >
             <span class="candidate-code">{{ item.code }}</span>
             <span>{{ item.name }}</span>
+            <span class="candidate-status" :class="{ 'is-delisted': !item.isActive }">
+              {{ item.isActive ? '在市' : '退市' }}
+            </span>
             <span class="candidate-exchange">{{ item.exchange }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-if="scope === 'market'" class="filter-field">
+        <span class="filter-label">证券状态</span>
+        <div class="status-toggle">
+          <button
+            class="btn btn-sm"
+            :class="universe === 'active' ? 'btn-primary' : 'btn-secondary'"
+            :disabled="running"
+            @click="universe = 'active'"
+          >
+            在市
+          </button>
+          <button
+            class="btn btn-sm"
+            :class="universe === 'delisted' ? 'btn-primary' : 'btn-secondary'"
+            :disabled="running"
+            @click="universe = 'delisted'"
+          >
+            退市
           </button>
         </div>
       </div>
@@ -325,8 +381,6 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <p v-if="scope === 'stock' && !selectedCode" class="update-hint">请先搜索并选择一只证券</p>
-
     <div v-if="running && scope === 'stock'" class="single-status" aria-live="polite">
       <span class="spinner"></span>
       <span>正在更新 {{ selectedName || selectedCode }}…</span>
@@ -337,7 +391,7 @@ onBeforeUnmount(() => {
         <div class="progress-bar" :style="{ width: `${percent}%` }"></div>
       </div>
       <p class="progress-line" aria-live="polite">
-        已处理 {{ progress?.processed ?? 0 }}/{{ progress?.total ?? 0 }}
+        已处理 {{ progress?.processed ?? 0 }}/{{ progress?.total ?? 0 }}（{{ universeLabel }}）
         · 成功 {{ progress?.successCount ?? 0 }}
         · 失败 {{ progress?.failedCount ?? 0 }}
         <template v-if="currentStock"> · 当前 {{ currentStock }}</template>
@@ -353,8 +407,11 @@ onBeforeUnmount(() => {
     >
       <p v-if="result.success">
         <template v-if="result.scope === 'market'">
-          更新完成：成功 {{ result.successCount ?? 0 }} 只，失败 {{ result.failedCount ?? 0 }} 只，写入
-          {{ result.barsWritten ?? 0 }} 条<template v-if="rangeText">（{{ rangeText }}）</template>
+          更新完成（{{ resultUniverseLabel }}）：成功 {{ result.successCount ?? 0 }} 只，失败
+          {{ result.failedCount ?? 0 }} 只，写入 {{ result.barsWritten ?? 0 }} 条<template
+            v-if="rangeText"
+            >（{{ rangeText }}）</template
+          >
         </template>
         <template v-else-if="(result.barsWritten ?? 0) > 0">
           更新完成：写入 {{ result.barsWritten }} 条<template v-if="rangeText">（{{ rangeText }}）</template>
@@ -426,6 +483,11 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+.status-toggle {
+  display: flex;
+  gap: var(--space-1);
+}
+
 .date-input {
   width: 10rem;
 }
@@ -466,17 +528,21 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
 }
 
+.candidate-status {
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+
+  &.is-delisted {
+    color: var(--color-warning, var(--color-danger));
+  }
+}
+
 .candidate-exchange {
   margin-left: auto;
   font-size: var(--font-size-xs);
   color: var(--text-tertiary);
 }
 
-.update-hint {
-  margin: 0;
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
-}
 
 .single-status {
   display: flex;

@@ -310,12 +310,19 @@ export function saveSecurities(
   }, db);
 }
 
-/** 读取全部证券（可选仅在市） */
+/** 读取全部证券（可选仅在市或仅退市） */
 export function listSecurities(
   db: MarketDatabase,
-  options: { activeOnly?: boolean } = {}
+  options: { activeOnly?: boolean; delistedOnly?: boolean } = {}
 ): MarketSecurityRow[] {
-  const where = options.activeOnly ? 'WHERE is_active = 1' : '';
+  if (options.activeOnly && options.delistedOnly) {
+    throw new Error('activeOnly 与 delistedOnly 不能同时为 true');
+  }
+  const where = options.activeOnly
+    ? 'WHERE is_active = 1'
+    : options.delistedOnly
+      ? 'WHERE is_active = 0'
+      : '';
   const rows = queryMarketRows(
     `SELECT code, exchange, name, type, industry, list_date, delist_date, is_active, code_source
      FROM securities ${where} ORDER BY code`,
@@ -1646,43 +1653,6 @@ export function markPendingDailyTasksSuccessExcept(
       modified += executeMarket(
         `UPDATE sync_state
          SET status = 'success', retry_count = 0, next_retry_at = NULL, last_error = NULL, updated_at = ?
-         WHERE task_key = ? AND status = 'pending'`,
-        [now, taskKey],
-        db
-      );
-    }
-  }, db);
-  return modified;
-}
-
-/**
- * 把停牌数据刷新后确认属于停牌覆盖的 pending 日线任务恢复为 success。
- *
- * 只回退已有断点的任务，只修改 status 与 updated_at：
- * - 不推进 last_success_date，复牌后仍可重新分类为真实缺口
- * - 不清理重试信息，不影响其它 pending 任务
- */
-export function revertSuspensionCoveredPendingTasks(
-  db: MarketDatabase,
-  coveredTaskKeys: readonly string[],
-  now: number = Math.floor(Date.now() / 1000)
-): number {
-  const covered = new Set(coveredTaskKeys);
-  const taskKeys = listDailyTasks(db)
-    .filter(task => task.status === 'pending' && task.lastSuccessDate !== null)
-    .map(task => (task.stockCode === null ? null : buildTaskKey(task.stockCode, task.dataKind)))
-    .filter((taskKey): taskKey is string => taskKey !== null && covered.has(taskKey));
-
-  if (taskKeys.length === 0) {
-    return 0;
-  }
-
-  let modified = 0;
-  transactionMarket(() => {
-    for (const taskKey of taskKeys) {
-      modified += executeMarket(
-        `UPDATE sync_state
-         SET status = 'success', updated_at = ?
          WHERE task_key = ? AND status = 'pending'`,
         [now, taskKey],
         db

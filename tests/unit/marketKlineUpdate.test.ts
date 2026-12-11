@@ -22,6 +22,7 @@ import {
 } from '../../electron/services/marketDataSyncService';
 import {
   countTasks,
+  listSecurities,
   readAdjustFactors,
   readDailyRaw,
   readDerivedPeriods,
@@ -32,6 +33,7 @@ import {
 } from '../../electron/services/marketRepository';
 import type { GapNavigator } from '../../electron/services/marketGapNavigator';
 import type { MarketKlineItem, MarketSdkLike } from '../../electron/services/marketSdkClient';
+import { invalidateTradingCalendarCache } from '../../electron/services/tradingCalendarCache';
 
 const CALENDAR = [
   '2024-01-02',
@@ -53,6 +55,7 @@ let service: MarketSyncService | null = null;
 
 beforeEach(() => {
   db = openMarketDatabase(':memory:', true);
+  invalidateTradingCalendarCache();
   replaceTradingCalendar(db, CALENDAR, 'test');
 });
 
@@ -196,6 +199,27 @@ function createService(
   return service;
 }
 
+describe('证券名录筛选', () => {
+  it('按在市、退市与全部三种范围返回对应证券', () => {
+    seedSecurity('600519');
+    seedSecurity('000001');
+    seedSecurity('000002', { isActive: false });
+
+    expect(listSecurities(db, { activeOnly: true }).map(item => item.code)).toEqual([
+      '000001',
+      '600519',
+    ]);
+    expect(listSecurities(db, { delistedOnly: true }).map(item => item.code)).toEqual(['000002']);
+    expect(listSecurities(db).map(item => item.code)).toEqual(['000001', '000002', '600519']);
+  });
+
+  it('activeOnly 与 delistedOnly 同时为 true 时拒绝', () => {
+    expect(() => listSecurities(db, { activeOnly: true, delistedOnly: true })).toThrow(
+      /不能同时为 true/
+    );
+  });
+});
+
 describe('单只证券区间更新', () => {
   it('只写用户区间，锚点不落库，并重建因子与周/月线', async () => {
     seedSecurity('600519');
@@ -277,6 +301,23 @@ describe('单只证券区间更新', () => {
       '2024-01-11',
       '2024-01-12',
     ]);
+  });
+
+  it('单只范围允许更新退市证券', async () => {
+    seedSecurity('000002', { isActive: false });
+    const sync = createService(new Set(CALENDAR));
+
+    const result = await sync.updateKlineRange({
+      scope: 'stock',
+      stockCode: '000002',
+      startDate: '2024-01-08',
+      endDate: '2024-01-12',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.barsWritten).toBe(5);
+    expect(readDailyRaw(db, '000002')).toHaveLength(5);
+    expect(countTasks(db).total).toBe(0);
   });
 });
 
@@ -411,5 +452,62 @@ describe('全市场区间更新', () => {
     expect(readDailyRaw(db, '000001')).toHaveLength(0);
     expect(readDailyRaw(db, '000002')).toHaveLength(0);
     expect(countTasks(db).total).toBe(0);
+  });
+
+  it('指定退市范围时只遍历退市证券', async () => {
+    seedSecurity('600519', { exchange: 'SH' });
+    seedSecurity('000002', { exchange: 'SZ', isActive: false });
+
+    const sync = createService(new Set(CALENDAR));
+    const result = await sync.updateKlineRange({
+      scope: 'market',
+      universe: 'delisted',
+      startDate: '2024-01-08',
+      endDate: '2024-01-12',
+    });
+
+    expect(result.totalSecurities).toBe(1);
+    expect(result.processed).toBe(1);
+    expect(result.successCount).toBe(1);
+    expect(result.failedCount).toBe(0);
+    expect(result.success).toBe(true);
+    expect(readDailyRaw(db, '000002')).toHaveLength(5);
+    expect(readDailyRaw(db, '600519')).toHaveLength(0);
+    expect(countTasks(db).total).toBe(0);
+  });
+
+  it('退市证券无数据时按写入 0 条成功处理', async () => {
+    seedSecurity('000002', { exchange: 'SZ', isActive: false });
+
+    const sync = createService(new Set());
+    const result = await sync.updateKlineRange({
+      scope: 'market',
+      universe: 'delisted',
+      startDate: '2024-01-08',
+      endDate: '2024-01-12',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.processed).toBe(1);
+    expect(result.successCount).toBe(1);
+    expect(result.failedCount).toBe(0);
+    expect(result.barsWritten).toBe(0);
+    expect(readDailyRaw(db, '000002')).toHaveLength(0);
+    expect(countTasks(db).total).toBe(0);
+  });
+
+  it('退市范围为空时返回可读错误', async () => {
+    seedSecurity('600519', { exchange: 'SH' });
+
+    const sync = createService(new Set(CALENDAR));
+    const result = await sync.updateKlineRange({
+      scope: 'market',
+      universe: 'delisted',
+      startDate: '2024-01-08',
+      endDate: '2024-01-12',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('退市证券');
   });
 });

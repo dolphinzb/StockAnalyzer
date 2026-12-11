@@ -49,6 +49,7 @@ import {
   type GapNavigator,
 } from '../../electron/services/marketGapNavigator';
 import type { MarketKlineItem, MarketSdkLike } from '../../electron/services/marketSdkClient';
+import { invalidateTradingCalendarCache } from '../../electron/services/tradingCalendarCache';
 
 /** 稀疏交易日历：覆盖缺口两端与最新交易日 */
 const CALENDAR = [
@@ -80,6 +81,7 @@ let service: MarketSyncService | null = null;
 
 beforeEach(() => {
   db = openMarketDatabase(':memory:', true);
+  invalidateTradingCalendarCache();
   replaceTradingCalendar(db, CALENDAR, 'test');
 });
 
@@ -390,6 +392,7 @@ describe('缺口续拉', () => {
 
   it('17:00 前当天行情尚未发布时不发单日请求、不记缺口、不推进断点', async () => {
     replaceTradingCalendar(db, [...CALENDAR, '2026-11-25'], 'test');
+    invalidateTradingCalendarCache();
     seedSecurity('160618', '2014-12-25');
     upsertDailyRaw(
       db,
@@ -435,6 +438,7 @@ describe('缺口续拉', () => {
 
   it('17:00 后当天行情尚未发布时仍发起单日请求', async () => {
     replaceTradingCalendar(db, [...CALENDAR, '2026-11-25'], 'test');
+    invalidateTradingCalendarCache();
     seedSecurity('160618', '2014-12-25');
     upsertDailyRaw(
       db,
@@ -522,6 +526,7 @@ describe('缺口续拉', () => {
 
   it('当天数据已发布时 17:00 后正常推进断点', async () => {
     replaceTradingCalendar(db, [...CALENDAR, '2026-11-25'], 'test');
+    invalidateTradingCalendarCache();
     seedSecurity('160618', '2014-12-25');
     upsertDailyRaw(
       db,

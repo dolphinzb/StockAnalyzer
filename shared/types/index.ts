@@ -1175,6 +1175,14 @@ export interface MarketSyncControlResult {
   error?: string;
 }
 
+/** 手动更新交易日历返回体（不经过任务链路） */
+export interface MarketCalendarRefreshResult {
+  success: boolean;
+  /** 本次写入的交易日条数 */
+  written?: number;
+  error?: string;
+}
+
 /** 直连更新证券名录与行业的结果 */
 export interface SecuritiesRefreshResult {
   success: boolean;
@@ -1318,14 +1326,19 @@ export interface MarketKlineBar {
   changeAmount: number | null;
 }
 
-/** K 线区间更新范围：全市场在市证券 / 单只证券 */
+/** K 线区间更新范围：全市场 / 单只证券 */
 export type MarketKlineUpdateScope = 'market' | 'stock';
+
+/** 全市场更新覆盖的证券状态：在市 / 退市 */
+export type MarketKlineUpdateUniverse = 'active' | 'delisted';
 
 /** K 线区间更新入参（日期格式 YYYY-MM-DD） */
 export interface MarketKlineUpdateRequest {
   scope: MarketKlineUpdateScope;
   /** scope = 'stock' 时必填 */
   stockCode?: string;
+  /** 仅 scope = 'market' 生效，缺省按 'active' 处理 */
+  universe?: MarketKlineUpdateUniverse;
   startDate: string;
   endDate: string;
 }
@@ -1438,6 +1451,8 @@ export interface MarketKlineUpdateProgress {
 /** 行情库管理 API（preload 暴露） */
 export interface MarketDataAPI {
   getStatus(): Promise<MarketSyncStatus>;
+  /** 直接下载并更新交易日历，不创建任务、不修改同步控制状态 */
+  refreshCalendar(): Promise<MarketCalendarRefreshResult>;
   /** 真实待补任务明细（与 incrementalTaskCount 同口径） */
   getPendingTasks(): Promise<MarketPendingTaskItem[]>;
   startFullBackfill(): Promise<MarketSyncControlResult>;

@@ -2,11 +2,11 @@
 
 **Capability**: securities-directory-ui  
 **Status**: Active  
-**Last Updated**: 2026-12-10
+**Last Updated**: 2026-12-11
 
 ## Purpose
 
-本规格定义「股票列表」页面（`SecuritiesDirectoryView.vue`）的入口位置、名录字段展示、搜索与筛选交互、分页、三种差异化空态、从名录加入自选与跳转 K 线查看的路径，以及该页面不发起实时行情请求的边界。页面只使用本地 `securities` 名录，不触发行情库同步。
+本规格定义「股票列表」页面（`SecuritiesDirectoryView.vue`）的入口位置、名录字段展示、搜索与筛选交互、分页、三种差异化空态、从名录加入自选与跳转 K 线查看的路径，以及该页面不发起实时行情请求的边界。页面名录只使用本地 `securities` 数据，不触发行情库同步任务；交易日历由独立入口维护。
 ## Requirements
 ### Requirement: 系统提供独立的股票列表页面入口
 
@@ -174,6 +174,26 @@
 - **WHEN** 用户打开股票列表页、输入关键字、切换筛选或翻页
 - **THEN** 系统只查询本地名录，不调用 `market:securities:refresh` 或任何同步通道
 
+### Requirement: 页面提供更新交易日历操作
+
+系统 SHALL 在股票列表页头部提供「更新交易日历」按钮，与「更新股票列表」并列。点击后 MUST 调用一次 `market:calendar:refresh`，直接下载并更新交易日历；该操作 MUST NOT 调用 `market:sync:start`、`market:sync:refresh-universe`、`market:sync:incremental` 或任何任务调度通道，MUST NOT 重新查询证券名录。更新期间按钮 MUST 禁用并显示更新中，重复点击 MUST NOT 发起第二次请求。结束后 SHALL 显示写入条数或错误，按钮恢复可用。
+
+#### Scenario: 点击更新交易日历
+- **WHEN** 用户点击「更新交易日历」
+- **THEN** 系统调用一次 `market:calendar:refresh`，不调用任何行情库同步任务通道
+
+#### Scenario: 更新期间重复点击
+- **WHEN** 交易日历更新尚未结束
+- **THEN** 按钮处于禁用状态，页面不发起第二次请求
+
+#### Scenario: 更新完成
+- **WHEN** `market:calendar:refresh` 返回成功
+- **THEN** 页面显示写入条数，名录表格不重新查询
+
+#### Scenario: 更新失败
+- **WHEN** `market:calendar:refresh` 返回失败
+- **THEN** 页面显示可读错误，按钮恢复可用
+
 ### Requirement: 更新股票列表时显示不可关闭的进度弹出层
 页面 SHALL 在点击「更新股票列表」后显示进度弹出层。更新进行中弹出层 MUST NOT 提供关闭按钮，MUST NOT 因点击遮罩或 ESC 关闭；遮层 MUST NOT 拦截侧边栏导航，用户 SHALL 能切换到其它页面。弹出层 SHALL 显示当前阶段、行业阶段的已处理数与总数、进度条与已用时间。
 
@@ -222,4 +242,43 @@
 #### Scenario: 完成后保留清单
 - **WHEN** 更新完成
 - **THEN** 弹出层仍显示完整步骤清单与最终结果，不自动关闭
+
+### Requirement: 股票列表页提供当日停复牌入口与弹窗
+
+系统 SHALL 在股票列表页头部提供始终可见的「当日停复牌」文字链接，点击后 SHALL 打开弹窗。弹窗 MUST 展示最新交易日的当日停牌清单与当日复牌清单，至少包含股票代码、名称、停牌时间、预计复牌时间和停牌原因；复牌清单还 MUST 展示实际复牌日期。弹窗 MUST 展示停牌数、新增停牌数、复牌数、数据状态与最近成功采集时间；清单为空时 MUST 显示明确的空状态。弹窗数据 SHALL 通过 `market:suspension:status` 只读查询，并 SHALL 支持通过 `market:suspension:refresh` 手动刷新；该刷新 MUST NOT 修改 `sync_state` 任务表、MUST NOT 启动任务调度、MUST NOT 注册定时器或轮询。页面打开、筛选、翻页 MUST NOT 自动触发停复牌刷新；重复点击刷新 MUST NOT 发起第二次并发请求。数据状态为 `stale` 或 `unavailable` 时弹窗 MUST 显示警告。行情库管理页 MUST NOT 再提供该入口或弹窗。
+
+#### Scenario: 从股票列表页打开当日停复牌
+
+- **WHEN** 用户点击股票列表页头部的「当日停复牌」链接
+- **THEN** 系统打开弹窗并展示最新交易日的停复牌统计、数据状态和清单
+
+#### Scenario: 入口在数据为空时仍可见
+
+- **WHEN** 当日停牌数和复牌数均为零，或停复牌数据状态为 `stale` / `unavailable`
+- **THEN** 「当日停复牌」链接仍然显示，点击后弹窗显示明确空状态或数据状态警告
+
+#### Scenario: 展示当日停牌清单
+
+- **WHEN** 最新交易日存在已确认停牌的股票
+- **THEN** 弹窗展示这些股票的代码、名称、停牌时间、预计复牌时间和原因
+
+#### Scenario: 展示当日复牌清单
+
+- **WHEN** 最新交易日存在已确认复牌的股票
+- **THEN** 弹窗展示这些股票的代码、名称、停牌时间、实际复牌日期和原因
+
+#### Scenario: 手动刷新不触碰任务表
+
+- **WHEN** 用户在弹窗中点击「刷新停复牌数据」且刷新成功
+- **THEN** 系统抓取并写入停复牌数据、更新弹窗内容，`sync_state` 中任务状态保持不变，且不启动行情同步任务
+
+#### Scenario: 刷新期间防重
+
+- **WHEN** 刷新停复牌数据尚未完成，用户再次点击刷新按钮
+- **THEN** 按钮保持禁用，系统不发起第二次刷新请求
+
+#### Scenario: 页面交互不自动刷新
+
+- **WHEN** 用户打开股票列表页、输入关键字、切换筛选或翻页
+- **THEN** 系统不调用 `market:suspension:refresh`
 

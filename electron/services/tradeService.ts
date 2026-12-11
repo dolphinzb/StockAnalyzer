@@ -242,12 +242,15 @@ export function calcHoldingPrice(
 ): CalcResult {
   const fund = isFund(stockCode);
   const commissionMin = fund ? 0 : MIN_FEE;  // ETF/基金佣金免最低5元
+  // 前序快照兜底：历史缺陷可能写入 Infinity/NaN，按零持仓处理，避免继续污染后续链条
+  const prevCount = preRecord && Number.isFinite(preRecord.holdingCount) ? preRecord.holdingCount : 0;
+  const prevPrice = preRecord && Number.isFinite(preRecord.holdingPrice) ? preRecord.holdingPrice : 0;
 
   if (tradeType === 'DIVIDEND') {
     if (preRecord) {
       return {
-        holdingCount: preRecord.holdingCount,
-        holdingPrice: Math.round((preRecord.holdingPrice - tradePrice) * 1000) / 1000,
+        holdingCount: prevCount,
+        holdingPrice: Math.round((prevPrice - tradePrice) * 1000) / 1000,
       };
     }
     return { holdingCount: 0, holdingPrice: 0 };
@@ -259,7 +262,10 @@ export function calcHoldingPrice(
   // 过户费：仅股票收取（沪深两市双向）；ETF/基金免过户费
   const transferFee = fund ? 0 : Math.round(tradeAmount * TRANSFER_FEE_RATE * 100) / 100;
 
-  if (!preRecord) {
+  if (!preRecord || prevCount === 0) {
+    if (tradeCount === 0) {
+      return { holdingCount: 0, holdingPrice: 0 };
+    }
     const totalCost = tradeCount * tradePrice + tradeFee + transferFee;
 
     const newHoldingPrice = Math.round((totalCost * 1000) / tradeCount) / 1000;
@@ -269,18 +275,24 @@ export function calcHoldingPrice(
     };
   }
 
+  const newCount = prevCount + tradeCount;
+  if (newCount === 0) {
+    // 清仓：成本基准已无意义，归零，避免 0 做除数产生 Infinity/NaN 并污染后续记录
+    return { holdingCount: 0, holdingPrice: 0 };
+  }
+
   if (tradeType === 'BUY') {
     // 买入：股票收佣金+过户费；ETF/基金仅收佣金
     const newHoldingPrice = Math.round(
-      (preRecord.holdingCount * preRecord.holdingPrice +
+      (prevCount * prevPrice +
         tradeCount * tradePrice +
         tradeFee +
         transferFee) *
       1000 /
-      (preRecord.holdingCount + tradeCount)
+      newCount
     ) / 1000;
     return {
-      holdingCount: preRecord.holdingCount + tradeCount,
+      holdingCount: newCount,
       holdingPrice: newHoldingPrice,
     };
   }
@@ -296,22 +308,22 @@ export function calcHoldingPrice(
 
     // 卖出：股票收佣金+印花税+过户费；ETF/基金仅收佣金
     const newHoldingPrice = Math.round(
-      (preRecord.holdingCount * preRecord.holdingPrice +
+      (prevCount * prevPrice +
         tradeCount * tradePrice +
         tradeFee +
         tax +
         transferFee) *
       1000 /
-      (preRecord.holdingCount + tradeCount)
+      newCount
     ) / 1000;
     return {
-      holdingCount: preRecord.holdingCount + tradeCount,
+      holdingCount: newCount,
       holdingPrice: newHoldingPrice,
     };
   }
 
   return {
-    holdingCount: preRecord.holdingCount,
-    holdingPrice: preRecord.holdingPrice,
+    holdingCount: prevCount,
+    holdingPrice: prevPrice,
   };
 }

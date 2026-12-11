@@ -456,6 +456,7 @@ export const SCHEMAS = {
     v.object('input', {
       ...tradeInputShape,
       id: v.number('input.id', { integer: true, min: 1 }),
+      holdingPrice: v.optional(v.number('input.holdingPrice', { positive: true }), undefined),
     }),
   ],
   positionDeleteRecord: [v.number('id', { integer: true, min: 1 })],

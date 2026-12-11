@@ -63,6 +63,8 @@ export interface UpdateTradeInput {
   tradeDate: string;
   tradePrice: number;
   tradeCount: number;
+  /** 用户显式指定的持仓成本；缺省则由服务端按公式计算 */
+  holdingPrice?: number;
 }
 
 export interface LogReadResult {

@@ -807,27 +807,61 @@ export interface UpdateTradeInput {
   tradeDate: string;
   tradePrice: number;
   tradeCount: number;
+  /** 用户显式指定的持仓成本；缺省或与库中相同则按公式计算 */
+  holdingPrice?: number;
+}
+
+/** 持仓快照链的区间重放选项 */
+export interface HoldingChainReplayOptions {
+  /** 重放起点日期（含该日期）；缺省表示该股票全量重放 */
+  fromDate?: string;
+  /** 用户显式覆盖的成本：该记录写用户值，不再按公式计算，随后作为递推基准 */
+  holdingPriceOverride?: { id: number; holdingPrice: number };
+  /** 目标数据库实例（测试可注入内存库） */
+  target?: Database;
 }
 
 /**
- * 按交易日期 + id 顺序，以零持仓为起点重放该股票的持仓快照链。
+ * 按交易日期 + id 顺序重放该股票的持仓快照链。
  * 编辑/删除任意历史交易后调用，快照字段只由服务端计算。
+ * 传入 `fromDate` 时只重放该日期及之后的记录；起点前一条快照不可信时退化为全量重放。
  */
-export function rebuildHoldingChain(stockCode: string, target?: Database): void {
+export function rebuildHoldingChain(stockCode: string, options: HoldingChainReplayOptions = {}): void {
+  const database = options.target ?? getDb();
   const rows = queryRows(
     `SELECT id, stock_code, stock_name, trade_date, trade_type, trade_price, trade_count, holding_count, holding_price
      FROM trade_record WHERE stock_code = ?
      ORDER BY trade_date ASC, id ASC`,
     [stockCode],
-    target
+    database
   );
   if (rows.length === 0) {
     return;
   }
 
-  let previous: TradeRecord | null = null;
-  for (const row of rows) {
-    const record = rowToTradeRecord(row);
+  let startIndex = 0;
+  if (options.fromDate) {
+    const found = rows.findIndex(row => String(row[3]) >= options.fromDate!);
+    if (found === -1) {
+      return;
+    }
+    startIndex = found;
+  }
+
+  let previous: TradeRecord | null = startIndex > 0 ? rowToTradeRecord(rows[startIndex - 1]) : null;
+  if (previous && (!Number.isFinite(previous.holdingCount) || !Number.isFinite(previous.holdingPrice))) {
+    // 前缀快照已被污染，按异常值继续递推只会扩散错误，退化为全量重放
+    log.warn(`持仓快照链前缀异常，退化为全量重放: ${stockCode}（起点 ${options.fromDate}）`);
+    rebuildHoldingChain(stockCode, { target: database });
+    return;
+  }
+
+  log.debug(
+    `重放持仓快照链: ${stockCode}，起点 ${options.fromDate ?? '最早'}，本次 ${rows.length - startIndex} 条`
+  );
+
+  for (let index = startIndex; index < rows.length; index++) {
+    const record = rowToTradeRecord(rows[index]);
     const calc: CalcResult = calcHoldingPrice(
       previous,
       record.tradeType,
@@ -835,12 +869,17 @@ export function rebuildHoldingChain(stockCode: string, target?: Database): void 
       record.tradeCount,
       record.stockCode
     );
+    const override = options.holdingPriceOverride;
+    const holdingPrice =
+      override && override.id === record.id && Number.isFinite(override.holdingPrice)
+        ? override.holdingPrice
+        : calc.holdingPrice;
     execute(
       `UPDATE trade_record SET holding_count = ?, holding_price = ? WHERE id = ?`,
-      [calc.holdingCount, calc.holdingPrice, record.id],
-      target
+      [calc.holdingCount, holdingPrice, record.id],
+      database
     );
-    previous = { ...record, holdingCount: calc.holdingCount, holdingPrice: calc.holdingPrice };
+    previous = { ...record, holdingCount: calc.holdingCount, holdingPrice };
   }
 }
 
@@ -880,30 +919,73 @@ function earliestLinkedDate(database: Database, tradeId: number): string | null 
 export function updateTradeRecord(input: UpdateTradeInput, options: WriteOptions = {}): TradeRecord {
   const database = options.target ?? getDb();
   log.debug('updateTradeRecord input:', JSON.stringify(input));
-  const original = queryRows(`SELECT stock_code FROM trade_record WHERE id = ?`, [input.id], database);
+  const original = queryRows(
+    `SELECT id, stock_code, stock_name, trade_date, trade_type, trade_price, trade_count, holding_count, holding_price
+     FROM trade_record WHERE id = ?`,
+    [input.id],
+    database
+  );
   if (original.length === 0) {
     throw new Error('交易记录不存在');
   }
-  const previousStockCode = original[0][0] as string;
+  const before = rowToTradeRecord(original[0]);
   const earliestDate = earliestLinkedDate(database, input.id);
+
+  // 只有数量 / 交易价格 / 持仓成本允许编辑，代码、名称、类型、日期一律以库中原值为准
+  const immutableChanged =
+    before.stockCode !== input.stockCode ||
+    before.stockName !== input.stockName ||
+    before.tradeType !== input.tradeType ||
+    before.tradeDate !== input.tradeDate;
+  if (immutableChanged) {
+    log.warn(`忽略不可编辑字段的变更: id=${input.id}（代码/名称/类型/日期以库中值为准）`);
+  }
+  const effective: UpdateTradeInput = {
+    ...input,
+    stockCode: before.stockCode,
+    stockName: before.stockName,
+    tradeType: before.tradeType,
+    tradeDate: before.tradeDate,
+  };
 
   execute(
     `UPDATE trade_record
      SET stock_code = ?, stock_name = ?, trade_date = ?, trade_type = ?, trade_price = ?, trade_count = ?
      WHERE id = ?`,
-    [input.stockCode, input.stockName, input.tradeDate, input.tradeType, input.tradePrice, input.tradeCount, input.id],
+    [
+      effective.stockCode,
+      effective.stockName,
+      effective.tradeDate,
+      effective.tradeType,
+      effective.tradePrice,
+      effective.tradeCount,
+      effective.id,
+    ],
     database
   );
 
-  rebuildHoldingChain(input.stockCode, database);
-  if (previousStockCode !== input.stockCode) {
-    rebuildHoldingChain(previousStockCode, database);
+  const priceChanged = before.tradePrice !== effective.tradePrice;
+  const countChanged = before.tradeCount !== effective.tradeCount;
+  // 入参成本与库中值不同 → 视为用户显式指定该行持仓成本
+  const holdingPriceOverride =
+    typeof effective.holdingPrice === 'number' &&
+    Number.isFinite(effective.holdingPrice) &&
+    effective.holdingPrice !== before.holdingPrice
+      ? { id: effective.id, holdingPrice: effective.holdingPrice }
+      : undefined;
+
+  if (priceChanged || countChanged || holdingPriceOverride) {
+    rebuildHoldingChain(effective.stockCode, {
+      fromDate: effective.tradeDate,
+      holdingPriceOverride,
+      target: database,
+    });
   }
 
-  syncLinkedTransferAmounts(database, input.id, input);
+  syncLinkedTransferAmounts(database, effective.id, effective);
   if (earliestDate) {
-    // 交易日期可能被改到更早，重算起点必须覆盖新旧两个位置
-    const recalcFrom = earliestDate < input.tradeDate ? earliestDate : input.tradeDate;
+    // 日期不可编辑，重算起点取关联明细最早日期与交易日期中较早者
+    const recalcFrom = earliestDate < effective.tradeDate ? earliestDate : effective.tradeDate;
     recalculateBalancesFrom(database, recalcFrom);
   }
 
@@ -921,18 +1003,20 @@ export function updateTradeRecord(input: UpdateTradeInput, options: WriteOptions
 
 export function deleteTradeRecord(id: number, options: WriteOptions = {}): void {
   const database = options.target ?? getDb();
-  const original = queryRows(`SELECT stock_code FROM trade_record WHERE id = ?`, [id], database);
+  const original = queryRows(`SELECT stock_code, trade_date FROM trade_record WHERE id = ?`, [id], database);
   if (original.length === 0) {
     throw new Error('交易记录不存在');
   }
   const stockCode = original[0][0] as string;
+  const tradeDate = original[0][1] as string;
   const earliestDate = earliestLinkedDate(database, id);
 
   // 先删除关联的资金明细，再删除交易记录
   execute(`DELETE FROM transfer_records WHERE trade_record_id = ?`, [id], database);
   execute(`DELETE FROM trade_record WHERE id = ?`, [id], database);
 
-  rebuildHoldingChain(stockCode, database);
+  // 删除会改变周期边界，从被删记录日期起（含同日记录）重放
+  rebuildHoldingChain(stockCode, { fromDate: tradeDate, target: database });
   if (earliestDate) {
     recalculateBalancesFrom(database, earliestDate);
   }

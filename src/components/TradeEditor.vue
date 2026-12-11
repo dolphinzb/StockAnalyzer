@@ -20,6 +20,7 @@ interface TradeRecord {
   tradeDate: string;
   tradePrice: number;
   tradeCount: number;
+  holdingPrice?: number;
 }
 
 const props = defineProps<{
@@ -37,6 +38,8 @@ const tradeType = ref<'BUY' | 'SELL' | 'DIVIDEND'>('BUY');
 const tradeDate = ref(new Date().toISOString().split('T')[0]);
 const tradePrice = ref<number | string>('');
 const tradeCount = ref<number | string>('');
+/** 持仓成本：仅编辑态可写，新增时由服务端计算 */
+const holdingPrice = ref<number | string>('');
 const errorMessage = ref('');
 const candidates = ref<SecuritiesDirectoryItem[]>([]);
 const showCandidates = ref(false);
@@ -58,8 +61,16 @@ watch(() => props.record, (record) => {
     tradeDate.value = record.tradeDate.split('T')[0];
     tradePrice.value = record.tradePrice;
     tradeCount.value = record.tradeCount;
+    holdingPrice.value = record.holdingPrice ?? '';
   }
 }, { immediate: true });
+
+/** 交易类型的中文标签（编辑态只读展示） */
+const TRADE_TYPE_LABELS: Record<'BUY' | 'SELL' | 'DIVIDEND', string> = {
+  BUY: '买入',
+  SELL: '卖出',
+  DIVIDEND: '股息',
+};
 
 /** 本地证券名录检索：关键字按代码或名称包含匹配（含退市证券） */
 async function querySecurities(keyword: string): Promise<SecuritiesDirectoryItem[]> {
@@ -251,6 +262,13 @@ function validateForm(): boolean {
     errorMessage.value = '股息类型数量请输入0';
     return false;
   }
+  if (props.record) {
+    const cost = Number(holdingPrice.value);
+    if (holdingPrice.value === '' || isNaN(cost) || cost <= 0) {
+      errorMessage.value = '请输入有效的持仓成本';
+      return false;
+    }
+  }
   if (!tradeDate.value) {
     errorMessage.value = '请选择交易日期';
     return false;
@@ -264,7 +282,7 @@ async function handleSubmit() {
     return;
   }
   try {
-    emit('save', {
+    const payload: TradeRecord & { id?: number } = {
       id: props.record?.id,
       stockCode: stockCode.value.trim(),
       stockName: stockName.value.trim(),
@@ -272,7 +290,12 @@ async function handleSubmit() {
       tradeDate: tradeDate.value,
       tradePrice: Number(tradePrice.value),
       tradeCount: Number(tradeCount.value),
-    });
+    };
+    // 只有编辑态才提交持仓成本，新增由服务端计算
+    if (props.record) {
+      payload.holdingPrice = Number(holdingPrice.value);
+    }
+    emit('save', payload);
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '保存失败';
   }
@@ -294,7 +317,8 @@ function handleClose() {
     <form class="editor-form" @submit.prevent="handleSubmit">
       <div class="form-item">
         <label class="form-label" for="stockCode">股票代码</label>
-        <div class="code-field">
+        <span v-if="record" class="readonly-value">{{ record.stockCode }}</span>
+        <div v-else class="code-field">
           <input
             id="stockCode"
             v-model="stockCode"
@@ -302,7 +326,6 @@ function handleClose() {
             type="text"
             placeholder="如: 600519 / 茅台"
             autocomplete="off"
-            :disabled="!!record"
             @input="handleStockCodeInput"
             @focus="handleStockCodeFocus"
             @blur="handleStockCodeBlur"
@@ -325,12 +348,14 @@ function handleClose() {
             </button>
           </div>
         </div>
-        <span class="helper-text">输入代码或名称，从本地证券名录中选择</span>
+        <span v-if="!record" class="helper-text">输入代码或名称，从本地证券名录中选择</span>
       </div>
 
       <div class="form-item">
         <label class="form-label" for="stockName">股票名称</label>
+        <span v-if="record" class="readonly-value">{{ record.stockName }}</span>
         <input
+          v-else
           id="stockName"
           v-model="stockName"
           class="input"
@@ -341,7 +366,8 @@ function handleClose() {
 
       <div class="form-item">
         <label class="form-label" for="tradeType">交易类型</label>
-        <select id="tradeType" v-model="tradeType" class="select">
+        <span v-if="record" class="readonly-value">{{ TRADE_TYPE_LABELS[record.tradeType] }}</span>
+        <select v-else id="tradeType" v-model="tradeType" class="select">
           <option value="BUY">买入</option>
           <option value="SELL">卖出</option>
           <option value="DIVIDEND">股息</option>
@@ -350,7 +376,8 @@ function handleClose() {
 
       <div class="form-item">
         <label class="form-label" for="tradeDate">交易日期</label>
-        <input id="tradeDate" v-model="tradeDate" class="input" type="date" />
+        <span v-if="record" class="readonly-value">{{ record.tradeDate.split('T')[0] }}</span>
+        <input v-else id="tradeDate" v-model="tradeDate" class="input" type="date" />
       </div>
 
       <div class="form-item">
@@ -379,6 +406,19 @@ function handleClose() {
         <span v-if="tradeType === 'DIVIDEND'" class="helper-text">股息类型数量请输入0</span>
       </div>
 
+      <div v-if="record" class="form-item">
+        <label class="form-label" for="holdingPrice">持仓成本</label>
+        <input
+          id="holdingPrice"
+          v-model="holdingPrice"
+          class="input"
+          type="text"
+          inputmode="decimal"
+          placeholder="如: 5.5200"
+        />
+        <span class="helper-text">手工修改后，该记录及其之后的持仓成本按新值递推</span>
+      </div>
+
       <div v-if="errorMessage" class="error-message">
         {{ errorMessage }}
       </div>
@@ -397,6 +437,19 @@ function handleClose() {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+}
+
+// 编辑态只读字段：视觉上与禁用输入框一致
+.readonly-value {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-color-light);
+  border-radius: var(--radius-md);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
 }
 
 .code-field {

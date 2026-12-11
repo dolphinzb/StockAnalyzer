@@ -119,6 +119,7 @@ import {
   buildSohuBatchPlans,
   ymdToIso,
   type RateLimiter,
+  type SohuBatchPlan,
   type SohuBatchTaskInput,
 } from './marketSyncPolicy';
 import {
@@ -1991,24 +1992,20 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   };
 
   /**
-   * 区间更新的搜狐批量预取
+   * 区间更新的批计划生成
    *
-   * 与增量预取同一实现：按锚点分桶、50 只/批；结果写入 runDailyBarCache。
-   * 批次失败时不写缓存，对应证券在逐只流程中直接走单股请求。
+   * 与增量预取同一口径：按锚点分桶、50 只/批；这里只生成计划，不发起请求。
+   * 批量不可用（开关关闭或缺批量接口）时返回空计划，由调用方降级为逐只单股请求。
    */
-  const prefetchRangeBars = async (
+  const buildRangePrefetchPlans = (
     securities: readonly MarketSecurityRow[],
     startDate: string,
-    endDate: string,
-    onBatchProgress?: (progress: {
-      batches: number;
-      totalBatches: number;
-      requests: number;
-    }) => void
-  ): Promise<{ batches: number; requests: number }> => {
+    endDate: string
+  ): { plans: SohuBatchPlan[]; securityByCode: Map<string, MarketSecurityRow> } => {
+    const securityByCode = new Map(securities.map(security => [security.code, security]));
     const getHistoryKlines = deps.sdk.getHistoryKlines;
     if (!SOHU_BATCH_ENABLED || !getHistoryKlines || securities.length === 0) {
-      return { batches: 0, requests: 0 };
+      return { plans: [], securityByCode };
     }
 
     const calendar = getCalendar();
@@ -2025,102 +2022,104 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     }));
     const plans = buildSohuBatchPlans(tasks, calendar, endDate);
     if (plans.length === 0) {
-      return { batches: 0, requests: 0 };
+      return { plans, securityByCode };
     }
-    log.info(`区间更新批量预取开始: ${plans.length} 批，${securities.length} 只`);
+    log.info(`区间更新批量预取计划: ${plans.length} 批，${securities.length} 只`);
+    return { plans, securityByCode };
+  };
 
-    const securityByCode = new Map(securities.map(security => [security.code, security]));
+  /**
+   * 拉取单个批计划的区间日线，并只把这一批写入 runDailyBarCache
+   *
+   * 批次失败（重试耗尽或被停止）时不写缓存，对应证券在处理时直接走单股请求。
+   * 返回本批中实际可请求的证券代码与请求次数。
+   */
+  const fetchRangeBatch = async (
+    plan: SohuBatchPlan,
+    securityByCode: Map<string, MarketSecurityRow>
+  ): Promise<{ stockCodes: string[]; requests: number }> => {
+    const getHistoryKlines = deps.sdk.getHistoryKlines;
+    if (!SOHU_BATCH_ENABLED || !getHistoryKlines) {
+      return { stockCodes: [], requests: 0 };
+    }
+
+    const stockCodes: string[] = [];
+    const symbols: string[] = [];
+    for (const code of plan.stockCodes) {
+      const security = securityByCode.get(code);
+      if (security) {
+        stockCodes.push(security.code);
+        symbols.push(sdkSymbol(security.code, security.exchange));
+      }
+    }
+    if (symbols.length === 0) {
+      return { stockCodes, requests: 0 };
+    }
+
     let requests = 0;
-
-    for (let index = 0; index < plans.length; index += 1) {
+    let succeeded = false;
+    for (let attempt = 0; attempt <= SOHU_BATCH_MAX_RETRIES; attempt += 1) {
       if (stopped) {
         break;
       }
-      const plan = plans[index];
-      const symbols: string[] = [];
-      for (const code of plan.stockCodes) {
-        const security = securityByCode.get(code);
-        if (security) {
-          symbols.push(sdkSymbol(security.code, security.exchange));
-        }
-      }
-      if (symbols.length === 0) {
-        continue;
-      }
-
-      let succeeded = false;
-      for (let attempt = 0; attempt <= SOHU_BATCH_MAX_RETRIES; attempt += 1) {
-        if (stopped) {
-          break;
-        }
-        try {
-          requests += 1;
-          const bySymbol = await limited(() =>
-            getHistoryKlines(symbols, {
-              period: 'daily',
-              adjust: '',
-              startDate: isoToYmd(plan.requestStartDate),
-              endDate: isoToYmd(plan.endDate),
-            })
+      try {
+        requests += 1;
+        const bySymbol = await limited(() =>
+          getHistoryKlines(symbols, {
+            period: 'daily',
+            adjust: '',
+            startDate: isoToYmd(plan.requestStartDate),
+            endDate: isoToYmd(plan.endDate),
+          })
+        );
+        for (const symbol of symbols) {
+          runDailyBarCache.set(
+            symbol,
+            toDailyBars(bySymbol.get(symbol) ?? [], plan.requestStartDate, plan.endDate)
           );
-          for (const symbol of symbols) {
-            runDailyBarCache.set(
-              symbol,
-              toDailyBars(bySymbol.get(symbol) ?? [], plan.requestStartDate, plan.endDate)
-            );
-          }
-          succeeded = true;
-          // debug 级别：只走 console 传输（dev 终端可见），文件传输保留 info 及以上
-          log.debug(
-            `区间更新批量预取成功（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}）`
+        }
+        succeeded = true;
+        // debug 级别：只走 console 传输（dev 终端可见），文件传输保留 info 及以上
+        log.debug(
+          `区间更新批量预取成功（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}）`
+        );
+        break;
+      } catch (error) {
+        if (stopped || attempt >= SOHU_BATCH_MAX_RETRIES) {
+          log.warn(
+            `区间更新批量预取失败（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}），回退单股: ${describeSyncError(error)}`
           );
           break;
-        } catch (error) {
-          if (stopped || attempt >= SOHU_BATCH_MAX_RETRIES) {
-            log.warn(
-              `区间更新批量预取失败（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}），回退单股: ${describeSyncError(error)}`
-            );
+        }
+        const retryAt = computeNextRetryAt({
+          retryCount: attempt + 1,
+          now: now(),
+          retryAfterMs: extractRetryAfterMs(error),
+          random,
+        });
+        const waitMs = Math.max(0, retryAt - now());
+        log.warn(
+          `区间更新批量预取失败（${symbols.length} 只），第 ${attempt + 1} 次重试将在 ${Math.round(
+            waitMs / 1000
+          )}s 后开始: ${describeSyncError(error)}`
+        );
+        while (!stopped) {
+          const remaining = retryAt - now();
+          if (remaining <= 0) {
             break;
           }
-          const retryAt = computeNextRetryAt({
-            retryCount: attempt + 1,
-            now: now(),
-            retryAfterMs: extractRetryAfterMs(error),
-            random,
-          });
-          const waitMs = Math.max(0, retryAt - now());
-          log.warn(
-            `区间更新批量预取失败（${symbols.length} 只），第 ${attempt + 1} 次重试将在 ${Math.round(
-              waitMs / 1000
-            )}s 后开始: ${describeSyncError(error)}`
-          );
-          while (!stopped) {
-            const remaining = retryAt - now();
-            if (remaining <= 0) {
-              break;
-            }
-            await sleep(Math.min(remaining, 500));
-          }
+          await sleep(Math.min(remaining, 500));
         }
       }
-
-      if (!succeeded) {
-        // 该批不写缓存，逐只流程会直接发起单股请求
-        for (const symbol of symbols) {
-          runDailyBarCache.delete(symbol);
-        }
-      }
-      onBatchProgress?.({
-        batches: index + 1,
-        totalBatches: plans.length,
-        requests,
-      });
     }
 
-    log.info(
-      `区间更新批量预取完成: ${plans.length} 批，缓存 ${runDailyBarCache.size} 只，请求 ${requests} 次`
-    );
-    return { batches: plans.length, requests };
+    if (!succeeded) {
+      // 该批不写缓存，处理时直接发起单股请求
+      for (const symbol of symbols) {
+        runDailyBarCache.delete(symbol);
+      }
+    }
+    return { stockCodes, requests };
   };
 
   /**
@@ -2723,44 +2722,18 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
         // 批量缓存只服务本次更新；IPC 层已保证不与行情库调度并发
         runDailyBarCache.clear();
 
-        if (request.scope === 'market') {
-          activeStep = 'download';
-          reporter.begin('download', `批量预取 ${targets.length} 只`);
-          const prefetched = await prefetchRangeBars(
-            targets,
-            request.startDate,
-            endDate,
-            progress => {
-              emit({
-                step: {
-                  id: 'download',
-                  status: 'running',
-                  detail: `批量预取 ${progress.batches}/${progress.totalBatches} 批，已请求 ${progress.requests} 次`,
-                },
-                requests: progress.requests,
-              });
-            }
-          );
-          result.requests = prefetched.requests;
-          reporter.done('download', {
-            detail: `批量预取 ${prefetched.batches} 批，请求 ${prefetched.requests} 次`,
-          });
-        }
-
         let processed = 0;
         let successCount = 0;
         let failedCount = 0;
         let barsTotal = 0;
-        let requestsTotal = result.requests ?? 0;
+        let requestsTotal = 0;
         let issueTotal = 0;
         let firstDate: string | null = null;
         let latestDate: string | null = null;
         const failures: MarketKlineUpdateFailure[] = [];
 
-        for (const target of targets) {
-          if (stopped) {
-            break;
-          }
+        /** 处理单只证券；结束后立即释放该只的批量缓存，避免全市场缓存累积 */
+        const processTarget = async (target: MarketSecurityRow): Promise<void> => {
           emit({
             total: targets.length,
             processed,
@@ -2798,6 +2771,9 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
               failures.push({ stockCode: target.code, stockName: target.name, error: message });
             }
             log.warn(`区间更新失败: ${target.code} ${target.name} - ${message}`);
+          } finally {
+            // 无论成功失败都断开引用，内存只驻留当前批
+            runDailyBarCache.delete(sdkSymbol(target.code, target.exchange));
           }
 
           processed += 1;
@@ -2812,6 +2788,53 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
             firstDate,
             latestDate,
           });
+        };
+
+        /** 逐只顺序处理；停止信号只在两只之间检查，不打断进行中的写入 */
+        const processTargets = async (list: readonly MarketSecurityRow[]): Promise<void> => {
+          for (const target of list) {
+            if (stopped) {
+              return;
+            }
+            await processTarget(target);
+          }
+        };
+
+        if (request.scope === 'market') {
+          activeStep = 'download';
+          reporter.begin('download', `批量预取 ${targets.length} 只`);
+          const { plans, securityByCode } = buildRangePrefetchPlans(
+            targets,
+            request.startDate,
+            endDate
+          );
+          if (plans.length === 0) {
+            // 批量能力不可用：保持原有降级，逐只发起单股请求
+            await processTargets(targets);
+          } else {
+            // 按批预取并即时处理：同一时刻只缓存当前一批，处理完即释放
+            for (let index = 0; index < plans.length; index += 1) {
+              if (stopped) {
+                break;
+              }
+              const fetched = await fetchRangeBatch(plans[index], securityByCode);
+              requestsTotal += fetched.requests;
+              emit({
+                step: {
+                  id: 'download',
+                  status: 'running',
+                  detail: `批量预取 ${index + 1}/${plans.length} 批，已请求 ${requestsTotal} 次`,
+                },
+                requests: requestsTotal,
+              });
+              const batchTargets = fetched.stockCodes
+                .map(code => securityByCode.get(code))
+                .filter((security): security is MarketSecurityRow => security !== undefined);
+              await processTargets(batchTargets);
+            }
+          }
+        } else {
+          await processTargets(targets);
         }
 
         result.processed = processed;

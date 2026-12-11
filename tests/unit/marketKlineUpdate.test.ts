@@ -186,14 +186,23 @@ function rawBar(tradeDate: string, close = 10): {
 function createService(
   dataDates: ReadonlySet<string>,
   failingCodes?: ReadonlySet<string>,
-  eventDates?: ReadonlySet<string>
+  eventDates?: ReadonlySet<string>,
+  now: () => number = () => BASE_TIME
+): MarketSyncService {
+  return createServiceWithSdk(makeSdk(dataDates, failingCodes, eventDates), dataDates, now);
+}
+
+function createServiceWithSdk(
+  sdk: MarketSdkLike,
+  dataDates: ReadonlySet<string>,
+  now: () => number = () => BASE_TIME
 ): MarketSyncService {
   service = createMarketSyncService({
     db,
-    sdk: makeSdk(dataDates, failingCodes, eventDates),
+    sdk,
     navigator: makeNavigator(dataDates),
     fetchText: async () => '',
-    now: () => BASE_TIME,
+    now,
     sleep: async () => undefined,
   });
   return service;
@@ -509,5 +518,76 @@ describe('全市场区间更新', () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain('退市证券');
+  });
+});
+
+describe('全市场按批预取', () => {
+  /** 51 只证券覆盖 50 只/批的两批边界 */
+  const BATCH_CODES = Array.from({ length: 51 }, (_, index) => String(600000 + index));
+  const BATCH_DATES = new Set(CALENDAR);
+
+  /** 库内已写入的原始日线条数，用于验证批间串行 */
+  function totalRawBars(): number {
+    return BATCH_CODES.reduce((sum, code) => sum + readDailyRaw(db, code).length, 0);
+  }
+
+  it('超过 50 只时按批预取并即时处理，第二批请求前第一批已写库', async () => {
+    for (const code of BATCH_CODES) {
+      seedSecurity(code);
+    }
+    const sdk = makeSdk(BATCH_DATES);
+    const rawBarsAtBatchRequest: number[] = [];
+    sdk.getHistoryKlines = async symbols => {
+      rawBarsAtBatchRequest.push(totalRawBars());
+      const bySymbol = new Map<string, MarketKlineItem[]>();
+      for (const symbol of symbols) {
+        bySymbol.set(symbol, sohuBars(BATCH_DATES, '2024-01-05', '2024-01-12'));
+      }
+      return bySymbol;
+    };
+
+    const sync = createServiceWithSdk(sdk, BATCH_DATES);
+    const result = await sync.updateKlineRange({
+      scope: 'market',
+      startDate: '2024-01-08',
+      endDate: '2024-01-12',
+    });
+
+    // 两批：首批请求时库内还没有任何写入；第二批请求时首批 50 只已处理完
+    expect(rawBarsAtBatchRequest).toHaveLength(2);
+    expect(rawBarsAtBatchRequest[0]).toBe(0);
+    expect(rawBarsAtBatchRequest[1]).toBe(50 * 5);
+    expect(result.totalSecurities).toBe(51);
+    expect(result.processed).toBe(51);
+    expect(result.successCount).toBe(51);
+    expect(result.barsWritten).toBe(51 * 5);
+  });
+
+  it('批量请求全部失败时回退单股请求，计数与写入不受影响', async () => {
+    for (const code of BATCH_CODES) {
+      seedSecurity(code);
+    }
+    const sdk = makeSdk(BATCH_DATES);
+    let batchCalls = 0;
+    sdk.getHistoryKlines = async () => {
+      batchCalls += 1;
+      throw new Error('模拟批量失败');
+    };
+
+    // 重试退避依赖时间推进，否则 sleep 立即返回会原地空转
+    let clock = BASE_TIME;
+    const sync = createServiceWithSdk(sdk, BATCH_DATES, () => (clock += 1000));
+    const result = await sync.updateKlineRange({
+      scope: 'market',
+      startDate: '2024-01-08',
+      endDate: '2024-01-12',
+    });
+
+    // 2 批 ×（1 次初始 + 3 次重试）
+    expect(batchCalls).toBe(8);
+    expect(result.processed).toBe(51);
+    expect(result.successCount).toBe(51);
+    expect(result.failedCount).toBe(0);
+    expect(result.barsWritten).toBe(51 * 5);
   });
 });

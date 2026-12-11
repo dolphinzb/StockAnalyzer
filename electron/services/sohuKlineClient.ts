@@ -20,6 +20,8 @@ export interface SohuKlineClientOptions {
   fetchBytes?: (url: string) => Promise<ArrayBuffer>;
   maxCacheEntries?: number;
   cacheTtlMs?: number;
+  /** 批量解析跳过异常条目时的回调，用于日志定位（单股请求仍直接报错） */
+  onSkippedEntry?: (code: string, status: number | undefined, msg: string | undefined) => void;
 }
 
 interface CachedRequest {
@@ -169,8 +171,13 @@ function parseSohuEntry(entry: SohuHistoryEntry): MarketKlineItem[] {
  * 解析批量搜狐响应，按 `cn_xxxxxx` 分组；第 11 字段忽略。
  *
  * `{}` 表示本批无数据，返回空 Map；静默缺失的 code 不出现在 Map 中。
+ * 单个条目异常（非 0 状态、缺少 code、hq 结构异常）只跳过该证券并回调，
+ * 不让一条脏数据毁掉整批。
  */
-export function parseSohuHistoryBatch(text: string): Map<string, MarketKlineItem[]> {
+export function parseSohuHistoryBatch(
+  text: string,
+  onSkipped?: (code: string, status: number | undefined, msg: string | undefined) => void
+): Map<string, MarketKlineItem[]> {
   const payload = JSON.parse(text) as SohuHistoryEntry[] | Record<string, unknown>;
   if (Array.isArray(payload)) {
     if (payload.length === 0) {
@@ -187,19 +194,42 @@ export function parseSohuHistoryBatch(text: string): Map<string, MarketKlineItem
     if (entry.status === 2 && /non-existent/i.test(String(entry.msg ?? ''))) {
       continue;
     }
-    if (typeof entry.code !== 'string' || entry.code.trim() === '') {
-      throw new Error('搜狐历史数据响应缺少 code');
+    const code = typeof entry.code === 'string' ? entry.code.trim() : '';
+    if (code === '') {
+      onSkipped?.('', entry.status, entry.msg);
+      continue;
     }
-    result.set(entry.code.trim(), parseSohuEntry(entry));
+    try {
+      result.set(code, parseSohuEntry(entry));
+    } catch {
+      // 非 0 状态等异常只影响该证券，其余证券数据保留
+      onSkipped?.(code, entry.status, entry.msg);
+    }
   }
   return result;
 }
 
-/** 解析单只证券的搜狐响应并按日期升序去重。 */
+/**
+ * 解析单只证券的搜狐响应并按日期升序去重。
+ *
+ * 单股请求是回退路径，异常状态必须直接报错，不能静默返回空数据。
+ */
 export function parseSohuHistory(text: string): MarketKlineItem[] {
-  const byCode = parseSohuHistoryBatch(text);
-  const first = byCode.values().next();
-  return first.done ? [] : first.value;
+  const payload = JSON.parse(text) as SohuHistoryEntry[] | Record<string, unknown>;
+  if (Array.isArray(payload)) {
+    if (payload.length === 0) {
+      throw new Error('搜狐历史数据响应为空');
+    }
+    const entry = payload[0];
+    if (entry.status === 2 && /non-existent/i.test(String(entry.msg ?? ''))) {
+      return [];
+    }
+    return parseSohuEntry(entry);
+  }
+  if (payload && typeof payload === 'object' && Object.keys(payload).length === 0) {
+    return [];
+  }
+  throw new Error('搜狐历史数据响应不是数组');
 }
 
 async function defaultFetchBytes(url: string): Promise<ArrayBuffer> {
@@ -272,7 +302,10 @@ export function createSohuKlineClient(options: SohuKlineClientOptions = {}): Soh
     const url = buildSohuHistoryUrls(sohuCodes, startDate, endDate);
     try {
       const buffer = await fetchBytes(url);
-      const byCode = parseSohuHistoryBatch(decodeSohuResponseBody(buffer));
+      const byCode = parseSohuHistoryBatch(
+        decodeSohuResponseBody(buffer),
+        options.onSkippedEntry
+      );
       const result = new Map<string, MarketKlineItem[]>();
       symbols.forEach((symbol, index) => {
         result.set(symbol, byCode.get(sohuCodes[index]) ?? []);

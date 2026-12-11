@@ -563,23 +563,6 @@ onUnmounted(() => {
   min-height: 100%;
 }
 
-.title-block {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-3);
-}
-
-.page-subtitle {
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-}
-
 .result-count {
   font-size: var(--font-size-xs);
   color: var(--text-secondary);

@@ -16,6 +16,11 @@ import { getMarketDb, exportMarketSnapshot, getMarketMeta, setMarketMeta, type M
 import type {
   MarketDataKind,
   MarketFailedTask,
+  MarketKlineUpdateEvent,
+  MarketKlineUpdateFailure,
+  MarketKlineUpdateRequest,
+  MarketKlineUpdateResult,
+  MarketKlineUpdateStepUpdate,
   MarketPendingTaskItem,
   MarketSuspensionStatus,
   MarketSyncControlResult,
@@ -36,6 +41,7 @@ import {
   getSuspensionEventsRevision,
   getSyncStateRevision,
   getTask,
+  hasRawBarAfter,
   insertPendingTasks,
   insertQualityIssues,
   lastFailedError,
@@ -49,7 +55,11 @@ import {
   markTaskSuccess,
   marketLevelTasks,
   nextScheduledRetryAt,
+  readAdjustFactorOnOrBefore,
+  readAdjustFactorsInRange,
   readDailyRaw,
+  readLastRawDateBefore,
+  readLastRawDatesBefore,
   readLatestAdjustFactor,
   rebuildDerivedPeriods,
   repairTaskBreakpoint,
@@ -235,6 +245,14 @@ export interface MarketSyncService {
   refreshSecuritiesDirect(
     onStep?: (step: SecuritiesRefreshStepUpdate) => void
   ): Promise<SecuritiesRefreshResult>;
+  /**
+   * 全市场或单只证券指定区间直接更新：
+   * 不创建任务、不改控制状态、不启动调度器；请求仍走服务内限速器。
+   */
+  updateKlineRange(
+    request: MarketKlineUpdateRequest,
+    onEvent?: (event: MarketKlineUpdateEvent) => void
+  ): Promise<MarketKlineUpdateResult>;
   /** 只重置 failed 任务并启动调度 */
   retryFailed(): Promise<MarketSyncControlResult>;
   /** 查询当日停复牌状态 */
@@ -1019,12 +1037,13 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     security: MarketSecurityRow,
     startDate: string,
     endDate: string,
-    options: { cache?: boolean } = {}
+    options: { cache?: boolean; usePrefetch?: boolean } = {}
   ): Promise<DailyBarRow[]> => {
     const symbol = sdkSymbol(security.code, security.exchange);
     const useCache = options.cache ?? true;
-    const cached =
-      useCache && readMode() === 'incremental' ? runDailyBarCache.get(symbol) : undefined;
+    // 增量任务默认读本次 run 的批量缓存；区间更新显式开启，避免依赖 sync_mode
+    const prefetchEnabled = options.usePrefetch ?? readMode() === 'incremental';
+    const cached = useCache && prefetchEnabled ? runDailyBarCache.get(symbol) : undefined;
     if (cached) {
       return cached.filter(bar => bar.tradeDate >= startDate && bar.tradeDate <= endDate);
     }
@@ -1067,6 +1086,8 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     exhausted: boolean;
     /** 探针确认没有更多可取得的数据（断点可推进到终点，避免每次重跑） */
     noMoreData: boolean;
+    /** 本次向数据源发起的请求次数（含探针） */
+    requests: number;
   }
 
   /**
@@ -1080,7 +1101,13 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
   const collectBarsWithResume = async (
     security: MarketSecurityRow,
     firstStart: string,
-    endDate: string
+    endDate: string,
+    options: {
+      /** 显式启用本次 run 的批量预取缓存（区间更新使用） */
+      usePrefetch?: boolean;
+      /** 拉取进度：请求次数、已取得条数、最新日期 */
+      onProgress?: (progress: { requests: number; bars: number; lastDate: string | null }) => void;
+    } = {}
   ): Promise<ResumeResult> => {
     const byDate = new Map<string, DailyBarRow>();
     const coveredRanges: CoveredRange[] = [];
@@ -1099,6 +1126,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     // 退市证券不续拉：仍按原有「一次请求」语义处理
     const resumeEnabled = security.isActive;
 
+    let latestBarDate: string | null = null;
     const merge = (rows: readonly DailyBarRow[]): string | null => {
       let last: string | null = null;
       for (const row of rows) {
@@ -1107,7 +1135,18 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           last = row.tradeDate;
         }
       }
+      if (last !== null && (latestBarDate === null || last > latestBarDate)) {
+        latestBarDate = last;
+      }
       return last;
+    };
+
+    const reportProgress = (): void => {
+      options.onProgress?.({
+        requests: requests + probes,
+        bars: byDate.size,
+        lastDate: latestBarDate,
+      });
     };
 
     const advance = (last: string): string =>
@@ -1144,8 +1183,10 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       // 首次请求可命中增量预取缓存，之后必须直连，否则缓存外的区间会一直为空
       const fetched = await fetchBars(security, cursor, endDate, {
         cache: requests === 0 && probes === 0,
+        usePrefetch: options.usePrefetch,
       });
       requests += 1;
+      reportProgress();
 
       if (fetched.length > 0) {
         const last = merge(fetched) ?? cursor;
@@ -1189,8 +1230,12 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
             exhausted = true;
             break;
           }
-          const candidates = await fetchBars(security, date, endDate, { cache: false });
+          const candidates = await fetchBars(security, date, endDate, {
+            cache: false,
+            usePrefetch: options.usePrefetch,
+          });
           probes += 1;
+          reportProgress();
           if (candidates.length === 0) {
             // 探针有数据、搜狐没有：该日已证「数据源缺失」，指针推进到下一个候选日
             coveredRanges.push({ start: date, end: date });
@@ -1237,8 +1282,12 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
           exhausted = true;
           break;
         }
-        const single = await fetchBars(security, day, day, { cache: false });
+        const single = await fetchBars(security, day, day, {
+          cache: false,
+          usePrefetch: options.usePrefetch,
+        });
         probes += 1;
+        reportProgress();
         coveredRanges.push({ start: day, end: day });
         if (single.length === 0) {
           continue;
@@ -1268,7 +1317,15 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     const bars = Array.from(byDate.values()).sort((left, right) =>
       left.tradeDate.localeCompare(right.tradeDate)
     );
-    return { bars, coveredRanges, navigatorDates, navigatorAvailable, exhausted, noMoreData };
+    return {
+      bars,
+      coveredRanges,
+      navigatorDates,
+      navigatorAvailable,
+      exhausted,
+      noMoreData,
+      requests: requests + probes,
+    };
   };
 
   /**
@@ -1284,9 +1341,9 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
     security: MarketSecurityRow,
     result: ResumeResult,
     suspensionIntervals: readonly SuspensionInterval[] = []
-  ): void => {
+  ): number => {
     if (result.coveredRanges.length === 0) {
-      return;
+      return 0;
     }
     const barDates = new Set(result.bars.map(bar => bar.tradeDate));
     const calendar = getCalendar();
@@ -1325,6 +1382,7 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       ...buildGapIssues(security.code, bothMissing, GAP_REASON_BOTH_MISSING, remaining),
     ].slice(0, remaining);
     recordIssues(issues);
+    return issues.length;
   };
 
   /** 日线行转因子推导所需的 K 线结构 */
@@ -1701,6 +1759,375 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       `${incremental ? '增量' : '全量'}日线下载成功: ${stockCode} ${security.name} ${newBars.length} 条, 截至 ${latestTradeDate}`
     );
     return latestTradeDate;
+  };
+
+  /** 区间更新步骤上报器 */
+  interface RangeUpdateReporter {
+    begin(id: string, detail?: string): void;
+    done(
+      id: string,
+      extra?: Pick<MarketKlineUpdateStepUpdate, 'count' | 'error' | 'startedAt' | 'detail'>
+    ): void;
+    fail(id: string, error: string): void;
+  }
+
+  /** 单只证券区间更新结果 */
+  interface SingleRangeUpdateOutcome {
+    barsWritten: number;
+    requests: number;
+    firstDate: string | null;
+    latestDate: string | null;
+    issueCount: number;
+  }
+
+  /** 创建区间更新步骤上报器；步骤耗时由服务内部维护 */
+  const createRangeReporter = (
+    emit: (event: MarketKlineUpdateEvent) => void
+  ): RangeUpdateReporter => {
+    const startedAtByStep = new Map<string, number>();
+    return {
+      begin(id, detail) {
+        const startedAt = Date.now();
+        startedAtByStep.set(id, startedAt);
+        emit({ step: { id, status: 'running', startedAt, detail } });
+      },
+      done(id, extra = {}) {
+        const startedAt = startedAtByStep.get(id) ?? Date.now();
+        emit({ step: { id, status: 'done', durationMs: Date.now() - startedAt, ...extra } });
+      },
+      fail(id, error) {
+        const startedAt = startedAtByStep.get(id) ?? Date.now();
+        emit({ step: { id, status: 'failed', durationMs: Date.now() - startedAt, error } });
+      },
+    };
+  };
+
+  /**
+   * 区间更新的因子维护
+   *
+   * 更新区间位于库内数据尾部且区间内无除权事件时，沿用锚点因子只写新区间；
+   * 其余情况（有事件、锚点因子缺失、区间之后已有数据、旧因子与沿用值不一致）全历史重算。
+   */
+  const refreshRangeFactors = (
+    stockCode: string,
+    bars: readonly DailyBarRow[],
+    startDate: string,
+    endDate: string
+  ): { mode: 'incremental' | 'full'; written: number } => {
+    if (bars.length === 0) {
+      return { mode: 'incremental', written: 0 };
+    }
+    // 区间之后仍有已存日线：qfq 依赖未来事件，不能沿用锚点因子
+    if (hasRawBarAfter(db, stockCode, endDate)) {
+      rebuildFactorsFromRaw(stockCode);
+      return { mode: 'full', written: 0 };
+    }
+    // 区间内（含锚点边界）出现除权事件：因子发生跳变
+    const derived = deriveSohuFactors(toKlineItems(bars));
+    if (derived.eventFactors.size > 0) {
+      rebuildFactorsFromRaw(stockCode);
+      return { mode: 'full', written: 0 };
+    }
+    // 锚点 = 本次请求覆盖的第一根日线（正常即区间前最后一根日线）
+    const anchorDate = bars[0].tradeDate;
+    const qfqBase = readAdjustFactorOnOrBefore(db, stockCode, 'qfq', anchorDate);
+    const hfqBase = readAdjustFactorOnOrBefore(db, stockCode, 'hfq', anchorDate);
+    if (qfqBase === null || hfqBase === null) {
+      rebuildFactorsFromRaw(stockCode);
+      return { mode: 'full', written: 0 };
+    }
+    // 旧因子与沿用值不一致：旧数据中的事件已被修正
+    const existing = readAdjustFactorsInRange(db, stockCode, startDate, endDate);
+    const mismatch = existing.some(
+      row =>
+        Math.abs(row.qfqFactor - qfqBase) > 1e-9 || Math.abs(row.hfqFactor - hfqBase) > 1e-9
+    );
+    if (mismatch) {
+      rebuildFactorsFromRaw(stockCode);
+      return { mode: 'full', written: 0 };
+    }
+    const rows = bars
+      .filter(bar => bar.tradeDate >= startDate && bar.tradeDate <= endDate)
+      .map(bar => ({ tradeDate: bar.tradeDate, qfqFactor: qfqBase, hfqFactor: hfqBase }));
+    writeFactorRows(stockCode, rows, [], false);
+    return { mode: 'incremental', written: rows.length };
+  };
+
+  /**
+   * 更新单只证券的指定区间
+   *
+   * 锚点取该证券库内早于 startDate 的最后一根日线（仅作请求下界，不写库）；
+   * 写入范围严格为 [startDate, endDate]；随后全历史重建因子、重建周/月线并做质量检查。
+   */
+  const updateSingleRange = async (
+    security: MarketSecurityRow,
+    startDate: string,
+    endDate: string,
+    reporter: RangeUpdateReporter,
+    emit: (event: MarketKlineUpdateEvent) => void
+  ): Promise<SingleRangeUpdateOutcome> => {
+    let activeStep = 'prepare';
+    try {
+      const calendar = getCalendar();
+      reporter.begin('prepare');
+      const anchor =
+        readLastRawDateBefore(db, security.code, startDate) ??
+        previousTradingDay(calendar, startDate) ??
+        startDate;
+      reporter.done('prepare', { detail: `${startDate} ~ ${endDate}，锚点 ${anchor}` });
+
+      activeStep = 'download';
+      reporter.begin('download', `${anchor} ~ ${endDate}`);
+      const resumed = await collectBarsWithResume(security, anchor, endDate, {
+        usePrefetch: true,
+        onProgress: progress => {
+          emit({
+            step: {
+              id: 'download',
+              status: 'running',
+              count: progress.bars,
+              detail: `已请求 ${progress.requests} 次`,
+            },
+            bars: progress.bars,
+            latestDate: progress.lastDate,
+          });
+        },
+      });
+      // 锚点只作计算输入，不写库
+      const bars = resumed.bars.filter(
+        bar => bar.tradeDate >= startDate && bar.tradeDate <= endDate
+      );
+      reporter.done('download', { count: bars.length, detail: `请求 ${resumed.requests} 次` });
+
+      activeStep = 'write';
+      reporter.begin('write');
+      if (bars.length > 0) {
+        upsertDailyRaw(db, security.code, bars, DAILY_RAW_SOURCE, nowSec());
+        try {
+          closeSuspensionEventsForBars(
+            db,
+            security.code,
+            bars.map(bar => bar.tradeDate),
+            nowSec()
+          );
+        } catch (error) {
+          log.warn(
+            `关闭停牌事件失败（不阻断区间更新）: ${security.code} ${describeSyncError(error)}`
+          );
+        }
+      }
+      reporter.done('write', { count: bars.length });
+
+      activeStep = 'factors';
+      reporter.begin('factors');
+      let factorDetail = '无新增日线，跳过';
+      if (bars.length > 0) {
+        const factorResult = refreshRangeFactors(
+          security.code,
+          resumed.bars,
+          startDate,
+          endDate
+        );
+        factorDetail =
+          factorResult.mode === 'full'
+            ? '按库内全历史重算'
+            : `无事件，沿用锚点因子写入 ${factorResult.written} 条`;
+      }
+      reporter.done('factors', { detail: factorDetail });
+
+      activeStep = 'periods';
+      reporter.begin('periods');
+      if (bars.length > 0) {
+        rebuildDerivedPeriods(db, security.code, 'weekly', {
+          fromDate: startDate,
+          calendar,
+          now: nowSec(),
+        });
+        rebuildDerivedPeriods(db, security.code, 'monthly', {
+          fromDate: startDate,
+          calendar,
+          now: nowSec(),
+        });
+      }
+      reporter.done('periods', {
+        detail: bars.length > 0 ? '已重建受影响周/月线' : '无新增日线，跳过',
+      });
+
+      activeStep = 'quality';
+      reporter.begin('quality');
+      let issueCount = 0;
+      if (bars.length > 0) {
+        const suspensionIntervals = getSuspensionIntervals(endDate).get(security.code) ?? [];
+        const issues = collectRawIssues(
+          security,
+          bars,
+          { startDate, endDate },
+          suspensionIntervals
+        );
+        recordIssues(issues);
+        issueCount += issues.length;
+      }
+      // 缺口记录只覆盖用户区间：锚点区间不参与判定
+      const clippedRanges = resumed.coveredRanges
+        .map(range => ({
+          start: range.start < startDate ? startDate : range.start,
+          end: range.end > endDate ? endDate : range.end,
+        }))
+        .filter(range => range.start <= range.end);
+      if (clippedRanges.length > 0) {
+        const suspensionIntervals = getSuspensionIntervals(endDate).get(security.code) ?? [];
+        issueCount += recordResumeGaps(
+          security,
+          { ...resumed, coveredRanges: clippedRanges },
+          suspensionIntervals
+        );
+      }
+      reporter.done('quality', { count: issueCount });
+
+      return {
+        barsWritten: bars.length,
+        requests: resumed.requests,
+        firstDate: bars.length > 0 ? bars[0].tradeDate : null,
+        latestDate: bars.length > 0 ? bars[bars.length - 1].tradeDate : null,
+        issueCount,
+      };
+    } catch (error) {
+      reporter.fail(activeStep, describeSyncError(error));
+      throw error;
+    }
+  };
+
+  /**
+   * 区间更新的搜狐批量预取
+   *
+   * 与增量预取同一实现：按锚点分桶、50 只/批；结果写入 runDailyBarCache。
+   * 批次失败时不写缓存，对应证券在逐只流程中直接走单股请求。
+   */
+  const prefetchRangeBars = async (
+    securities: readonly MarketSecurityRow[],
+    startDate: string,
+    endDate: string,
+    onBatchProgress?: (progress: {
+      batches: number;
+      totalBatches: number;
+      requests: number;
+    }) => void
+  ): Promise<{ batches: number; requests: number }> => {
+    const getHistoryKlines = deps.sdk.getHistoryKlines;
+    if (!SOHU_BATCH_ENABLED || !getHistoryKlines || securities.length === 0) {
+      return { batches: 0, requests: 0 };
+    }
+
+    const calendar = getCalendar();
+    const anchors = readLastRawDatesBefore(
+      db,
+      securities.map(security => security.code),
+      startDate
+    );
+    const fallbackAnchor = previousTradingDay(calendar, startDate) ?? startDate;
+    const tasks: SohuBatchTaskInput[] = securities.map(security => ({
+      stockCode: security.code,
+      firstMissingDate: startDate,
+      anchorDate: anchors.get(security.code) ?? fallbackAnchor,
+    }));
+    const plans = buildSohuBatchPlans(tasks, calendar, endDate);
+    if (plans.length === 0) {
+      return { batches: 0, requests: 0 };
+    }
+    log.info(`区间更新批量预取开始: ${plans.length} 批，${securities.length} 只`);
+
+    const securityByCode = new Map(securities.map(security => [security.code, security]));
+    let requests = 0;
+
+    for (let index = 0; index < plans.length; index += 1) {
+      if (stopped) {
+        break;
+      }
+      const plan = plans[index];
+      const symbols: string[] = [];
+      for (const code of plan.stockCodes) {
+        const security = securityByCode.get(code);
+        if (security) {
+          symbols.push(sdkSymbol(security.code, security.exchange));
+        }
+      }
+      if (symbols.length === 0) {
+        continue;
+      }
+
+      let succeeded = false;
+      for (let attempt = 0; attempt <= SOHU_BATCH_MAX_RETRIES; attempt += 1) {
+        if (stopped) {
+          break;
+        }
+        try {
+          requests += 1;
+          const bySymbol = await limited(() =>
+            getHistoryKlines(symbols, {
+              period: 'daily',
+              adjust: '',
+              startDate: isoToYmd(plan.requestStartDate),
+              endDate: isoToYmd(plan.endDate),
+            })
+          );
+          for (const symbol of symbols) {
+            runDailyBarCache.set(
+              symbol,
+              toDailyBars(bySymbol.get(symbol) ?? [], plan.requestStartDate, plan.endDate)
+            );
+          }
+          succeeded = true;
+          // debug 级别：只走 console 传输（dev 终端可见），文件传输保留 info 及以上
+          log.debug(
+            `区间更新批量预取成功（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}）`
+          );
+          break;
+        } catch (error) {
+          if (stopped || attempt >= SOHU_BATCH_MAX_RETRIES) {
+            log.warn(
+              `区间更新批量预取失败（${symbols.length} 只，${plan.requestStartDate}~${plan.endDate}），回退单股: ${describeSyncError(error)}`
+            );
+            break;
+          }
+          const retryAt = computeNextRetryAt({
+            retryCount: attempt + 1,
+            now: now(),
+            retryAfterMs: extractRetryAfterMs(error),
+            random,
+          });
+          const waitMs = Math.max(0, retryAt - now());
+          log.warn(
+            `区间更新批量预取失败（${symbols.length} 只），第 ${attempt + 1} 次重试将在 ${Math.round(
+              waitMs / 1000
+            )}s 后开始: ${describeSyncError(error)}`
+          );
+          while (!stopped) {
+            const remaining = retryAt - now();
+            if (remaining <= 0) {
+              break;
+            }
+            await sleep(Math.min(remaining, 500));
+          }
+        }
+      }
+
+      if (!succeeded) {
+        // 该批不写缓存，逐只流程会直接发起单股请求
+        for (const symbol of symbols) {
+          runDailyBarCache.delete(symbol);
+        }
+      }
+      onBatchProgress?.({
+        batches: index + 1,
+        totalBatches: plans.length,
+        requests,
+      });
+    }
+
+    log.info(
+      `区间更新批量预取完成: ${plans.length} 批，缓存 ${runDailyBarCache.size} 只，请求 ${requests} 次`
+    );
+    return { batches: plans.length, requests };
   };
 
   /**
@@ -2220,6 +2647,184 @@ export function createMarketSyncService(deps: MarketSyncDeps): MarketSyncService
       }
     },
 
+    async updateKlineRange(
+      request: MarketKlineUpdateRequest,
+      onEvent?: (event: MarketKlineUpdateEvent) => void
+    ): Promise<MarketKlineUpdateResult> {
+      const emit = (event: MarketKlineUpdateEvent): void => {
+        onEvent?.(event);
+      };
+      const reporter = createRangeReporter(emit);
+      const result: MarketKlineUpdateResult = {
+        success: false,
+        scope: request.scope,
+        barsWritten: 0,
+        requests: 0,
+        firstDate: null,
+        latestDate: null,
+        issueCount: 0,
+      };
+
+      let activeStep = 'prepare';
+      try {
+        reporter.begin('prepare');
+        if (request.startDate > request.endDate) {
+          throw new Error('起始日期不能晚于截止日期');
+        }
+        const calendar = getCalendar();
+        if (calendar.length === 0) {
+          throw new Error('交易日历为空，请先执行全量回填');
+        }
+        const latest = latestTradingDay(calendar, localTodayIso(now()));
+        if (!latest) {
+          throw new Error('无法确定最新交易日');
+        }
+        // 截止日收敛到最新交易日，避免向数据源请求未来日期
+        const endDate = request.endDate > latest ? latest : request.endDate;
+        if (request.startDate > endDate) {
+          throw new Error('起始日期不能晚于最新交易日');
+        }
+
+        let targets: MarketSecurityRow[];
+        if (request.scope === 'stock') {
+          const code = request.stockCode ?? '';
+          const security = getSecurity(db, code);
+          if (!security) {
+            throw new Error(`证券不存在: ${code}`);
+          }
+          targets = [security];
+        } else {
+          // 全市场只覆盖在市证券，退市股走单只范围
+          targets = listSecurities(db, { activeOnly: true });
+        }
+        if (targets.length === 0) {
+          throw new Error('没有可更新的在市证券');
+        }
+        result.totalSecurities = targets.length;
+        reporter.done('prepare', {
+          detail: `${request.startDate} ~ ${endDate}，共 ${targets.length} 只`,
+        });
+
+        // 批量缓存只服务本次更新；IPC 层已保证不与行情库调度并发
+        runDailyBarCache.clear();
+
+        if (request.scope === 'market') {
+          activeStep = 'download';
+          reporter.begin('download', `批量预取 ${targets.length} 只`);
+          const prefetched = await prefetchRangeBars(
+            targets,
+            request.startDate,
+            endDate,
+            progress => {
+              emit({
+                step: {
+                  id: 'download',
+                  status: 'running',
+                  detail: `批量预取 ${progress.batches}/${progress.totalBatches} 批，已请求 ${progress.requests} 次`,
+                },
+                requests: progress.requests,
+              });
+            }
+          );
+          result.requests = prefetched.requests;
+          reporter.done('download', {
+            detail: `批量预取 ${prefetched.batches} 批，请求 ${prefetched.requests} 次`,
+          });
+        }
+
+        let processed = 0;
+        let successCount = 0;
+        let failedCount = 0;
+        let barsTotal = 0;
+        let requestsTotal = result.requests ?? 0;
+        let issueTotal = 0;
+        let firstDate: string | null = null;
+        let latestDate: string | null = null;
+        const failures: MarketKlineUpdateFailure[] = [];
+
+        for (const target of targets) {
+          if (stopped) {
+            break;
+          }
+          emit({
+            total: targets.length,
+            processed,
+            successCount,
+            failedCount,
+            currentStockCode: target.code,
+            currentStockName: target.name,
+            bars: barsTotal,
+            firstDate,
+            latestDate,
+          });
+
+          try {
+            const outcome = await updateSingleRange(
+              target,
+              request.startDate,
+              endDate,
+              reporter,
+              emit
+            );
+            successCount += 1;
+            barsTotal += outcome.barsWritten;
+            requestsTotal += outcome.requests;
+            issueTotal += outcome.issueCount;
+            if (outcome.firstDate && (firstDate === null || outcome.firstDate < firstDate)) {
+              firstDate = outcome.firstDate;
+            }
+            if (outcome.latestDate && (latestDate === null || outcome.latestDate > latestDate)) {
+              latestDate = outcome.latestDate;
+            }
+          } catch (error) {
+            failedCount += 1;
+            const message = describeSyncError(error);
+            if (failures.length < 20) {
+              failures.push({ stockCode: target.code, stockName: target.name, error: message });
+            }
+            log.warn(`区间更新失败: ${target.code} ${target.name} - ${message}`);
+          }
+
+          processed += 1;
+          emit({
+            total: targets.length,
+            processed,
+            successCount,
+            failedCount,
+            currentStockCode: target.code,
+            currentStockName: target.name,
+            bars: barsTotal,
+            firstDate,
+            latestDate,
+          });
+        }
+
+        result.processed = processed;
+        result.successCount = successCount;
+        result.failedCount = failedCount;
+        result.barsWritten = barsTotal;
+        result.requests = requestsTotal;
+        result.issueCount = issueTotal;
+        result.firstDate = firstDate;
+        result.latestDate = latestDate;
+        result.failed = failures;
+        result.success = failedCount === 0 && processed === targets.length;
+        if (!result.success) {
+          result.error =
+            failures.length > 0
+              ? `${failedCount} 只更新失败，示例：${failures[0].stockCode} ${failures[0].error}`
+              : '更新未完成';
+        }
+        return result;
+      } catch (error) {
+        const message = describeSyncError(error);
+        reporter.fail(activeStep, message);
+        result.success = false;
+        result.error = message;
+        return result;
+      }
+    },
+
     async retryFailed(): Promise<MarketSyncControlResult> {
       if (schedulerPromise) {
         return { success: false, error: '同步正在运行，请等待当前任务结束后再重试失败任务' };
@@ -2311,7 +2916,16 @@ export function getMarketSyncService(): MarketSyncService {
     const configuredRps = getMarketMeta(META_RPS, db);
     const sdkRps = configuredRps === null ? undefined : Number(configuredRps);
 
-    const klineClient = createSohuKlineClient();
+    const klineClient = createSohuKlineClient({
+      // 批量响应里的异常条目只跳过自身，这里留一条可定位的日志
+      onSkippedEntry: (code, status, msg) => {
+        log.warn(
+          `搜狐批量响应跳过异常条目: ${code || '(缺少 code)'} status=${String(status)} ${
+            msg ? `msg=${msg}` : ''
+          }`.trim()
+        );
+      },
+    });
     const fetchText = createDefaultFetchText();
     const suspension = createMarketSuspensionService({
       db,

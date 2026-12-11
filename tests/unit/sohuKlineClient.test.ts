@@ -162,10 +162,21 @@ describe('搜狐 K 线客户端', () => {
     expect(parsed.size).toBe(0);
   });
 
-  it('批量解析遇到其它异常状态抛错', () => {
-    expect(() =>
-      parseSohuHistoryBatch(JSON.stringify([{ status: 1, code: 'cn_600519', hq: [] }]))
-    ).toThrow('搜狐返回异常状态');
+  it('批量解析跳过异常条目并保留其它证券数据', () => {
+    const payload = [
+      { status: 1, code: 'cn_600519', hq: [] },
+      {
+        status: 0,
+        code: 'cn_000001',
+        hq: [['2025-01-02', '11', '11', '0', '0%', '11', '11', '100', '100', '1%']],
+      },
+    ];
+    const skipped: string[] = [];
+    const parsed = parseSohuHistoryBatch(JSON.stringify(payload), code => skipped.push(code));
+
+    expect(parsed.has('cn_600519')).toBe(false);
+    expect(parsed.get('cn_000001')).toHaveLength(1);
+    expect(skipped).toEqual(['cn_600519']);
   });
 
   it('批量接口一次请求返回按证券映射的结果，缺失 code 返回空数组', async () => {

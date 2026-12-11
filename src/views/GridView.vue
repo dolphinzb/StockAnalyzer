@@ -22,7 +22,7 @@ const activeComponent = computed(() => tabComponents[activeTab.value]);
 </script>
 
 <template>
-  <div class="page grid-view">
+  <div class="grid-view">
     <div class="tabs">
       <button
         :class="['tab', { active: activeTab === 'simulation' }]"
@@ -44,7 +44,7 @@ const activeComponent = computed(() => tabComponents[activeTab.value]);
       </button>
     </div>
 
-    <div class="tab-content">
+    <div class="tab-content tab-content-padded">
       <KeepAlive>
         <component :is="activeComponent" />
       </KeepAlive>
@@ -53,43 +53,12 @@ const activeComponent = computed(() => tabComponents[activeTab.value]);
 </template>
 
 <style scoped lang="scss">
-// 页面骨架、卡片、按钮、表单控件均由全局基础类提供，此处只保留 tab 导航布局
+// 带标签页的页面骨架：标签栏贴边，内边距由标签内容自己提供
 .grid-view {
-  overflow: auto;
-}
-
-.tabs {
-  display: flex;
-  gap: 0;
-  margin-bottom: var(--space-4);
-  border-bottom: 2px solid var(--border-color);
-}
-
-.tab {
-  margin-bottom: -2px;
-  padding: var(--space-3) var(--space-5);
-  font-family: inherit;
-  font-size: var(--font-size-sm);
-  color: var(--text-secondary);
-  background: none;
-  border: none;
-  border-bottom: 2px solid transparent;
-  cursor: pointer;
-  transition: color 0.2s ease;
-
-  &:hover {
-    color: var(--text-primary);
-  }
-
-  &.active {
-    color: var(--color-primary);
-    border-bottom-color: var(--color-primary);
-  }
-}
-
-.tab-content {
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  height: 100%;
 }
+
+
 </style>

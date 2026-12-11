@@ -1,7 +1,7 @@
 // 注意：窗口以 sandbox: true 运行，preload 只能 require('electron')。
 // 这里只能使用 import type；禁止从本地模块导入运行时值（会导致整个 preload 加载失败）。
 import { contextBridge, ipcRenderer } from 'electron';
-import type { AddTradeResult, AnalysisAPI, CalculateOpenInput, CalculatePositionInput, ConfigAPI, CreateStrategyInput, FundManagementAPI, GridAPI, GridStrategyAPI, IndexData, KlineAPI, KlinePeriod, IndustryAPI, MarketDataAPI, MarketKlineQuery, OpenResult, PatternSimilarityProgress, PositionResult, PriceUpdate, SecuritiesRefreshProgress, TransferRecordInput, TransferRecordUpdate, UpdateStrategyInput, WindowAPI } from '../shared/types';
+import type { AddTradeResult, AnalysisAPI, CalculateOpenInput, CalculatePositionInput, ConfigAPI, CreateStrategyInput, FundManagementAPI, GridAPI, GridStrategyAPI, IndexData, KlineAPI, KlinePeriod, IndustryAPI, MarketDataAPI, MarketKlineQuery, MarketKlineUpdateProgress, MarketKlineUpdateRequest, OpenResult, PatternSimilarityProgress, PositionResult, PriceUpdate, SecuritiesRefreshProgress, TransferRecordInput, TransferRecordUpdate, UpdateStrategyInput, WindowAPI } from '../shared/types';
 
 // LogAPI 本地定义
 interface LogReadResult {
@@ -324,6 +324,14 @@ const marketDataAPI: MarketDataAPI = {
   refreshSuspensions: () => ipcRenderer.invoke('market:suspension:refresh'),
   listSecurities: (query = {}) => ipcRenderer.invoke('market:securities:list', query),
   queryKline: (query: MarketKlineQuery) => ipcRenderer.invoke('market:kline:query', query),
+  updateKline: (request: MarketKlineUpdateRequest) =>
+    ipcRenderer.invoke('market:kline:update', request),
+  onKlineUpdateProgress: (callback: (progress: MarketKlineUpdateProgress) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: MarketKlineUpdateProgress) =>
+      callback(progress);
+    ipcRenderer.on('market:kline:update:progress', handler);
+    return () => ipcRenderer.removeListener('market:kline:update:progress', handler);
+  },
 };
 
 // 证券行业数据 API（行业分类的拉取、状态与取消）

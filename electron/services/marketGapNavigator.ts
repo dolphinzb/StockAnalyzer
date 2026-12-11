@@ -15,10 +15,10 @@ import type { MarketHttpFetch } from './marketUniverseService';
 
 /** 东财历史 K 线接口 */
 export const EASTMONEY_KLINE_API = 'https://push2his.eastmoney.com/api/qt/stock/kline/get';
-/** 探针请求的固定起止（一次取全历史，再由调用方按区间过滤） */
+/** 探针请求缺省起止（调用方未指定时取全历史） */
 export const NAVIGATION_BEG = '19900101';
 export const NAVIGATION_END = '20500101';
-/** 单次返回条数上限（取大值以一次拿全） */
+/** 单次返回条数上限（按调用方区间请求，这里只作上限保护） */
 export const NAVIGATION_LMT = 100000;
 /** 探针请求头 */
 const NAVIGATION_HEADERS: Record<string, string> = {
@@ -48,16 +48,25 @@ export function toEastmoneySecid(code: string, exchange: string): string {
   return `${exchange === 'SH' ? 1 : 0}.${code}`;
 }
 
-/** 构造东财历史 K 线请求 URL（只取日期列 `f51`） */
-export function buildEastmoneyKlineUrl(target: NavigationTarget): string {
+/**
+ * 构造东财历史 K 线请求 URL（只取日期列 `f51`）
+ *
+ * `startDate` / `endDate` 为 `YYYY-MM-DD` 或 `YYYYMMDD`；缺省取全历史。
+ * 探针按调用方给定的缺口区间请求，避免每次都拉全历史。
+ */
+export function buildEastmoneyKlineUrl(
+  target: NavigationTarget,
+  startDate: string = NAVIGATION_BEG,
+  endDate: string = NAVIGATION_END
+): string {
   const params = new URLSearchParams({
     secid: toEastmoneySecid(target.code, target.exchange),
     fields1: 'f1,f2',
     fields2: 'f51',
     klt: '101',
     fqt: '0',
-    beg: NAVIGATION_BEG,
-    end: NAVIGATION_END,
+    beg: startDate.replace(/-/g, ''),
+    end: endDate.replace(/-/g, ''),
     lmt: String(NAVIGATION_LMT),
   });
   return `${EASTMONEY_KLINE_API}?${params.toString()}`;
@@ -108,7 +117,7 @@ export function createEastmoneyGapNavigator(deps: NavigationDeps): GapNavigator 
     async fetchDates(target, start, end) {
       try {
         const text = await deps.fetchText({
-          url: buildEastmoneyKlineUrl(target),
+          url: buildEastmoneyKlineUrl(target, start, end),
           headers: { ...NAVIGATION_HEADERS },
         });
         const dates = parseEastmoneyKlineDates(text);

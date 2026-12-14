@@ -4,8 +4,6 @@
  * 本模块只做纯函数计算，不访问数据库/网络，便于单测覆盖边界条件。
  */
 
-import type { SuspensionDataState } from '../../shared/types';
-import type { MarketDataKind } from './marketSyncPolicy';
 import { previousTradingDay } from './marketSyncPolicy';
 
 /** 停复牌内置数据源标识 */
@@ -27,32 +25,6 @@ export interface SuspensionIntervalSource {
   stockCode: string;
   suspendDate: string;
   actualResumeDate: string | null;
-}
-
-/** 参与缺失分类的最小任务字段 */
-export interface IncrementalTaskLike {
-  taskKey: string;
-  stockCode: string | null;
-  dataKind: MarketDataKind;
-  lastSuccessDate: string | null;
-  status: string;
-}
-
-/** 单个任务的缺失分类 */
-export interface ClassifiedIncrementalTask {
-  taskKey: string;
-  stockCode: string | null;
-  dataKind: MarketDataKind;
-  lastSuccessDate: string | null;
-  /** last_success_date 的下一个交易日；无缺失时为 null。用于下载起点与写入范围，不用于展示 */
-  firstMissingDate: string | null;
-  /**
-   * 有效缺失首日：从 firstMissingDate 起跳过已确认停牌覆盖的交易日后的首个交易日。
-   * 仅用于缺失统计与页面展示；无缺失、停牌覆盖时为 null。
-   */
-  effectiveFirstMissingDate: string | null;
-  /** 缺失尾部是否全部被已确认停牌区间覆盖 */
-  suspensionCovered: boolean;
 }
 
 /**
@@ -128,159 +100,6 @@ export function isTailCovered(
     cursor = interval.end;
   }
   return false;
-}
-
-/** 取日历中第一个不早于 date 的下标（二分查找） */
-function lowerBoundIndex(calendar: readonly string[], date: string): number {
-  let low = 0;
-  let high = calendar.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (calendar[mid] < date) {
-      low = mid + 1;
-    } else {
-      high = mid;
-    }
-  }
-  return low;
-}
-
-/**
- * 计算有效缺失首日：从 from 起沿交易日历前进，跳过被停牌区间覆盖的交易日。
- *
- * intervals 必须升序、无重叠（buildSuspensionIntervals 的输出）。
- * 停牌日不可能有行情，因此不能作为“最早缺失日期”展示；
- * 该值只用于统计与展示，不改变下载起点。
- * @param calendar 升序交易日
- * @param intervals 该股票的合并停牌区间
- * @param from 首个缺失交易日
- * @param to 最新交易日（含）
- * @returns 首个未被覆盖的交易日；[from, to] 全部被覆盖时返回 null
- */
-export function firstUncoveredTradingDay(
-  calendar: readonly string[],
-  intervals: readonly SuspensionInterval[],
-  from: string,
-  to: string
-): string | null {
-  if (!from || from > to) {
-    return null;
-  }
-
-  let cursor = 0;
-  for (let index = lowerBoundIndex(calendar, from); index < calendar.length; index += 1) {
-    const date = calendar[index];
-    if (date > to) {
-      break;
-    }
-    // 跳过已经结束在当前日期之前的区间；end 为 null 表示永久停牌，不推进
-    while (
-      cursor < intervals.length &&
-      intervals[cursor].end !== null &&
-      (intervals[cursor].end as string) <= date
-    ) {
-      cursor += 1;
-    }
-    const interval = intervals[cursor];
-    const covered =
-      interval !== undefined &&
-      interval.start <= date &&
-      (interval.end === null || interval.end > date);
-    if (!covered) {
-      return date;
-    }
-  }
-  return null;
-}
-
-/**
- * 取日历中严格晚于 date 的首个交易日（二分查找，避免逐任务线性扫描）。
- */
-export function nextTradingDayFast(
-  calendar: readonly string[],
-  date: string
-): string | null {
-  let low = 0;
-  let high = calendar.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (calendar[mid] <= date) {
-      low = mid + 1;
-    } else {
-      high = mid;
-    }
-  }
-  return low < calendar.length ? calendar[low] : null;
-}
-
-/**
- * 计算任务缺失分类。
- *
- * 规则：firstMissingDate 到 latestTradeDate 的每个交易日都必须被
- * 已确认停牌区间覆盖；只覆盖首日不算，避免隐藏复牌后的真实缺口。
- * 停复牌数据不是 ok 时，全部按真实缺口处理。
- */
-export function classifyIncrementalTasks(
-  tasks: readonly IncrementalTaskLike[],
-  calendar: readonly string[],
-  latestTradeDate: string,
-  suspensionEvents: readonly SuspensionIntervalSource[],
-  suspensionDataState: SuspensionDataState
-): ClassifiedIncrementalTask[] {
-  const intervalsByCode =
-    suspensionDataState === 'ok' ? buildSuspensionIntervals(suspensionEvents) : new Map();
-
-  return tasks.map(task => {
-    if (!task.lastSuccessDate) {
-      return {
-        taskKey: task.taskKey,
-        stockCode: task.stockCode,
-        dataKind: task.dataKind,
-        lastSuccessDate: null,
-        firstMissingDate: null,
-        effectiveFirstMissingDate: null,
-        suspensionCovered: false,
-      };
-    }
-
-    const firstMissingDate = nextTradingDayFast(calendar, task.lastSuccessDate);
-    if (!firstMissingDate || firstMissingDate > latestTradeDate) {
-      return {
-        taskKey: task.taskKey,
-        stockCode: task.stockCode,
-        dataKind: task.dataKind,
-        lastSuccessDate: task.lastSuccessDate,
-        firstMissingDate: null,
-        effectiveFirstMissingDate: null,
-        suspensionCovered: false,
-      };
-    }
-
-    const intervals = task.stockCode ? intervalsByCode.get(task.stockCode) : undefined;
-    const suspensionCovered =
-      suspensionDataState === 'ok' &&
-      intervals !== undefined &&
-      isTailCovered(intervals, firstMissingDate, latestTradeDate);
-    // 停牌覆盖任务不参与统计；停复牌数据非 ok 时 intervals 为空，自动退化为 firstMissingDate
-    const effectiveFirstMissingDate = suspensionCovered
-      ? null
-      : firstUncoveredTradingDay(
-          calendar,
-          intervals ?? [],
-          firstMissingDate,
-          latestTradeDate
-        ) ?? firstMissingDate;
-
-    return {
-      taskKey: task.taskKey,
-      stockCode: task.stockCode,
-      dataKind: task.dataKind,
-      lastSuccessDate: task.lastSuccessDate,
-      firstMissingDate,
-      effectiveFirstMissingDate,
-      suspensionCovered,
-    };
-  });
 }
 
 /**

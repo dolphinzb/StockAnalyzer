@@ -1,14 +1,9 @@
 /**
  * 全市场同步策略原语（纯函数 / 可注入时钟，便于单测）
  *
- * 覆盖：并发与 RPS 上限、1 秒滑动窗口限速、指数退避与 Retry-After、
- * 交易日推进、任务键生成。本模块不依赖 electron 运行时。
+ * 覆盖：并发与 RPS 上限、匀速与随机限速、指数退避、交易日推进、
+ * 搜狐批量预取计划。本模块不依赖 electron 运行时。
  */
-
-import type { MarketDataKind } from '../../shared/types';
-
-/** 全量回填统一起点（早于 A 股首个交易日，由数据源按上市日截断） */
-export const BACKFILL_START_DATE = '19900101';
 
 /**
  * 并发默认值与上限
@@ -87,52 +82,6 @@ export interface RateLimiter {
   acquire(): Promise<void>;
   /** 最近 1 秒窗口内已放行的请求数（测试与状态展示用） */
   countInWindow(): number;
-}
-
-/**
- * 创建 1 秒滑动窗口限速器（不设 burst，并发的数量不能替代速率限制）
- * @param options.maxPerSecond 允许的最大请求数（自动 clamp）
- * @param options.now 时钟注入（默认 Date.now）
- * @param options.sleep 休眠注入（默认真实定时器）
- */
-export function createSlidingWindowRateLimiter(options: {
-  maxPerSecond?: number | null;
-  windowMs?: number;
-  now?: () => number;
-  sleep?: (ms: number) => Promise<void>;
-} = {}): RateLimiter {
-  const maxPerSecond = clampRequestsPerSecond(options.maxPerSecond);
-  const windowMs = options.windowMs && options.windowMs > 0 ? options.windowMs : RATE_WINDOW_MS;
-  const now = options.now ?? (() => Date.now());
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
-  const timestamps: number[] = [];
-
-  const prune = (current: number): void => {
-    while (timestamps.length > 0 && timestamps[0] <= current - windowMs) {
-      timestamps.shift();
-    }
-  };
-
-  return {
-    async acquire(): Promise<void> {
-      // 循环等待：可能被其它并发请求持续挤出窗口
-      for (;;) {
-        const current = now();
-        prune(current);
-        if (timestamps.length < maxPerSecond) {
-          timestamps.push(current);
-          return;
-        }
-        const wait = timestamps[0] + windowMs - current + 1;
-        await sleep(wait > 0 ? wait : 1);
-      }
-    },
-    countInWindow(): number {
-      const current = now();
-      prune(current);
-      return timestamps.length;
-    },
-  };
 }
 
 /**
@@ -267,84 +216,6 @@ export function computeBackoffDelay(retryCount: number, random: () => number = M
   const base = Math.min(BASE_RETRY_DELAY_MS * RETRY_BACKOFF_FACTOR ** (attempt - 1), MAX_RETRY_DELAY_MS);
   const jitter = Math.floor(random() * (RETRY_JITTER_MS + 1));
   return Math.min(base + jitter, MAX_RETRY_DELAY_MS);
-}
-
-/**
- * 解析 `Retry-After` 响应头
- * @param value 秒数字符串或 HTTP 日期
- * @param now 当前时间（毫秒），用于日期形式换算
- * @returns 毫秒延迟；无法解析时返回 null
- */
-export function parseRetryAfter(value: unknown, now: number = Date.now()): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-    return Math.floor(value * 1000);
-  }
-  if (typeof value !== 'string' || value.trim() === '') {
-    return null;
-  }
-  const seconds = Number(value);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.floor(seconds * 1000);
-  }
-  const parsed = Date.parse(value);
-  if (Number.isNaN(parsed)) {
-    return null;
-  }
-  return Math.max(0, parsed - now);
-}
-
-/**
- * 计算下一次重试时间戳
- * @param options.retryCount 本次失败后将累计的自动重试次数
- * @param options.now 当前时间（毫秒）
- * @param options.retryAfterMs 响应 `Retry-After` 解析值
- * @param options.random 抖动随机数注入
- * @returns epoch 毫秒
- */
-export function computeNextRetryAt(options: {
-  retryCount: number;
-  now: number;
-  retryAfterMs?: number | null;
-  random?: () => number;
-}): number {
-  const delay = computeBackoffDelay(options.retryCount, options.random);
-  const retryAfter = options.retryAfterMs && options.retryAfterMs > 0 ? options.retryAfterMs : 0;
-  return options.now + Math.max(delay, retryAfter);
-}
-
-/** 数据任务类型（复用 shared/types 的统一定义，不再本地重复声明） */
-export type { MarketDataKind };
-
-/** 市场级任务使用的固定伪代码 */
-export const MARKET_TASK_CODE = '__MARKET__';
-
-/** 市场级任务类型（不绑定具体股票） */
-export const MARKET_LEVEL_KINDS: readonly MarketDataKind[] = ['active_codes', 'delisted_codes'];
-
-/**
- * 股票级日线任务类型
- *
- * 一只证券只生成一个日线任务：一次请求取回原始日线后，qfq/hfq 因子由同一批数据在本地推导。
- */
-export const DAILY_KINDS: readonly MarketDataKind[] = ['raw_daily'];
-
-/** 数据任务类型的中文标签 */
-export const DATA_KIND_LABELS: Record<MarketDataKind, string> = {
-  active_codes: '在市证券名录',
-  delisted_codes: '退市证券清单',
-  calendar: '交易日历',
-  raw_daily: '原始日线',
-};
-
-/**
- * 生成任务键
- * @param stockCode 股票代码；市场级任务传 null
- * @param kind 数据类型
- * @returns `<stock_code>:<data_kind>` 或 `__MARKET__:<data_kind>`
- */
-export function buildTaskKey(stockCode: string | null | undefined, kind: MarketDataKind): string {
-  const code = stockCode && stockCode.trim() !== '' ? stockCode.trim() : MARKET_TASK_CODE;
-  return `${code}:${kind}`;
 }
 
 /** `YYYYMMDD` → `YYYY-MM-DD` */

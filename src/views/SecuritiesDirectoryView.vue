@@ -38,7 +38,7 @@ declare global {
   }
 }
 
-const { navigate, navigateToMarketKline } = useNavigation();
+const { navigateToMarketKline } = useNavigation();
 const { showToast } = useToast();
 const watchlistStore = useWatchlistStore();
 
@@ -297,10 +297,6 @@ async function handleEditorSave(input: AddStockInput): Promise<void> {
   }
 }
 
-function goToMarketData(): void {
-  navigate('market-data');
-}
-
 async function updateCalendar(): Promise<void> {
   if (calendarUpdating.value) {
     return;
@@ -496,9 +492,8 @@ onUnmounted(() => {
     </p>
 
     <div v-else-if="showUnsynced" class="empty-state">
-      <h2>行情库尚未同步</h2>
-      <p>证券名录为空。请先在「行情库」页执行全量回填，完成后即可在此浏览股票列表。</p>
-      <button class="btn btn-primary" @click="goToMarketData">前往行情库</button>
+      <h2>证券名录为空</h2>
+      <p>请先点击上方「更新股票列表」抓取名录，再到「K线查看 → 行情更新」按区间补充日线数据。</p>
     </div>
 
     <div v-else-if="showNoMatch" class="empty-state">

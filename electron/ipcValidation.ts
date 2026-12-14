@@ -456,6 +456,7 @@ export const SCHEMAS = {
     v.object('input', {
       ...tradeInputShape,
       id: v.number('input.id', { integer: true, min: 1 }),
+      holdingPrice: v.optional(v.number('input.holdingPrice', { positive: true }), undefined),
     }),
   ],
   positionDeleteRecord: [v.number('id', { integer: true, min: 1 })],
@@ -492,14 +493,8 @@ export const SCHEMAS = {
     }),
   ],
   klineGetTradeRecords: [v.string('stockCode', { minLength: 1, maxLength: 32 })],
-  // 行情库同步控制通道均为无入参命令，参数由主进程内部决定
+  // 行情库直连更新通道均为无入参命令
   marketCalendarRefresh: [],
-  marketSyncStatus: [],
-  marketSyncPendingTasks: [],
-  marketSyncStart: [],
-  marketSyncRefreshUniverse: [],
-  marketSyncIncremental: [],
-  marketSyncRetryFailed: [],
   // 直连更新证券名录与行业：无入参命令
   marketSecuritiesRefresh: [],
   marketSuspensionStatus: [],

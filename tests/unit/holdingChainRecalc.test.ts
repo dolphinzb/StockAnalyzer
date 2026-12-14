@@ -87,7 +87,7 @@ function seed(): void {
       [trade.date, calcStockBuyAmount(trade.price, 100, STOCK_CODE), trade.id]
     );
   }
-  rebuildHoldingChain(STOCK_CODE, database);
+  rebuildHoldingChain(STOCK_CODE, { target: database });
   recalculateBalancesFrom(database, '2026-01-01');
 }
 
@@ -150,19 +150,80 @@ describe('编辑交易后重放持仓快照链', () => {
     );
   });
 
-  it('把交易日期改到更早时按新顺序重放全链', () => {
+  it('修改数量只影响该笔及之后，之前的记录保持不变', () => {
     const before = readChain();
-    updateTradeRecord(editInput(3, { tradeDate: '2025-12-31', tradePrice: 14 }), {
-      target: database,
-    });
+    updateTradeRecord(editInput(3, { tradeCount: 300 }), { target: database });
     const after = readChain();
 
-    expect(after[0].id).toBe(3);
-    expect(after[0].tradeDate).toBe('2025-12-31');
-    // 原本的第一笔现在变成第二笔，快照必须基于新前序重新计算
-    expect(after[1].id).toBe(1);
-    expect(after[1].holdingPrice).not.toBe(before[0].holdingPrice);
-    expect(after[2].holdingCount).toBe(300);
+    expect(after[0]).toEqual(before[0]);
+    expect(after[1]).toEqual(before[1]);
+    expect(after[2].holdingCount).toBe(500);
+  });
+
+  it('手工修改持仓成本后，该行写用户值且其后记录按新基准递推', () => {
+    const before = readChain();
+    updateTradeRecord(editInput(2, { holdingPrice: 50 }), { target: database });
+    const after = readChain();
+
+    expect(after[0]).toEqual(before[0]);
+    expect(after[1].holdingPrice).toBe(50);
+    // 数量链不受成本覆盖影响
+    expect(after[1].holdingCount).toBe(before[1].holdingCount);
+    const expectedThird = calcHoldingPrice(
+      { ...after[1], holdingPrice: 50 } as never,
+      'BUY',
+      14,
+      100,
+      STOCK_CODE
+    );
+    expect(after[2].holdingPrice).toBe(expectedThird.holdingPrice);
+  });
+
+  it('三项均未变化时重复提交不改写任何快照', () => {
+    const before = readChain();
+    updateTradeRecord(editInput(2), { target: database });
+    expect(readChain()).toEqual(before);
+  });
+
+  it('入参试图修改交易类型或日期时以库中原值为准', () => {
+    updateTradeRecord(editInput(2, { tradeType: 'SELL', tradeDate: '2025-12-31' }), {
+      target: database,
+    });
+    const row = database.exec('SELECT trade_type, trade_date FROM trade_record WHERE id = 2')[0].values[0];
+    expect(String(row[0])).toBe('BUY');
+    expect(String(row[1])).toBe('2026-01-02');
+  });
+});
+
+describe('区间重放的前缀快照校验', () => {
+  it('起点前一条快照不可信时退化为全量重放，清仓行归零且后续为有限值', () => {
+    const code = '600036';
+    const trades = [
+      { id: 101, date: '2026-01-01', type: 'BUY', price: 10, count: 100 },
+      { id: 102, date: '2026-01-02', type: 'SELL', price: 12, count: -100 },
+      { id: 103, date: '2026-01-03', type: 'BUY', price: 8, count: 200 },
+    ];
+    for (const trade of trades) {
+      database.run(
+        `INSERT INTO trade_record (id, stock_code, stock_name, trade_date, trade_type, trade_price, trade_count, holding_count, holding_price)
+         VALUES (?, ?, '清仓测试', ?, ?, ?, ?, 0, 0)`,
+        [trade.id, code, trade.date, trade.type, trade.price, trade.count]
+      );
+    }
+    // 模拟历史缺陷：清仓行被写成 -Infinity
+    database.run('UPDATE trade_record SET holding_price = -9e999 WHERE id = 102');
+
+    rebuildHoldingChain(code, { fromDate: '2026-01-03', target: database });
+
+    const rows = database.exec(
+      `SELECT holding_count, holding_price FROM trade_record WHERE stock_code = ? ORDER BY trade_date ASC`,
+      [code]
+    )[0].values;
+    expect(Number(rows[1][0])).toBe(0);
+    expect(Number(rows[1][1])).toBe(0);
+    expect(Number(rows[2][0])).toBe(200);
+    expect(Number.isFinite(Number(rows[2][1]))).toBe(true);
+    expect(Number(rows[2][1])).toBeGreaterThan(8);
   });
 });
 

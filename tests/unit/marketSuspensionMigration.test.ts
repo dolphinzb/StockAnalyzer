@@ -68,7 +68,7 @@ describe('停复牌事件迁移', () => {
     first.close();
 
     const upgraded = openMarketDatabase(file, false);
-    expect(Number(queryMarketValue<number>('PRAGMA user_version', [], upgraded))).toBe(3);
+    expect(Number(queryMarketValue<number>('PRAGMA user_version', [], upgraded))).toBe(4);
     expect(
       queryMarketRows(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'suspension_events'",

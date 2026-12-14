@@ -90,22 +90,6 @@
 - **WHEN** 全部 `failed` 标的重试成功后再次触发重试
 - **THEN** 不发起任何请求，`skipped` 标的仍保持 `skipped`
 
-### Requirement: 刷新证券池后自动补齐新增标的的行业
-
-当用户触发刷新证券池时，系统 SHALL 在证券池任务完成后自动以 `missing` 模式补齐行业，无需用户额外操作。若证券池刷新本身失败，系统 MUST NOT 触发行业补齐。补齐过程 MUST NOT 覆盖已同步标的的行业值。
-
-#### Scenario: 刷新证券池完成后自动补行业
-- **WHEN** 用户点击刷新证券池，且该次刷新新增了 12 只证券
-- **THEN** 刷新完成后自动发起 `missing` 模式补齐，只有新增的 12 只产生请求
-
-#### Scenario: 证券池刷新失败不触发
-- **WHEN** 刷新证券池返回失败
-- **THEN** 不发起任何行业请求
-
-#### Scenario: 已同步行业不被刷新覆盖
-- **WHEN** 证券池刷新命中了 5000 只已同步标的
-- **THEN** 它们的 `industry` 值保持不变
-
 ### Requirement: 同步支持补齐缺失与全量重刷两种模式
 
 系统 SHALL 支持 `mode = 'missing'` 与 `mode = 'all'`。`missing` 模式 SHALL 只处理行业为空或状态非 `success` 的标的；`all` 模式 SHALL 重刷全部标的并覆盖已有值。默认模式 MUST 为 `missing`。

@@ -17,7 +17,6 @@ import PatternScanView from './views/PatternScanView.vue'
 import PatternSimilarityView from './views/PatternSimilarityView.vue'
 import SecuritiesDirectoryView from './views/SecuritiesDirectoryView.vue'
 import MarketKlineView from './views/MarketKlineView.vue'
-import MarketDataView from './views/MarketDataView.vue'
 
 const { currentViewId, navigate } = useNavigation()
 const watchlistStore = useWatchlistStore()
@@ -32,7 +31,6 @@ const viewComponents = {
   'pattern-similarity': PatternSimilarityView,
   'securities-directory': SecuritiesDirectoryView,
   'market-kline': MarketKlineView,
-  'market-data': MarketDataView,
   settings: SettingsView,
   log: LogPage
 }

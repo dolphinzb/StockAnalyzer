@@ -21,7 +21,6 @@ import {
   type MarketSyncService,
 } from '../../electron/services/marketDataSyncService';
 import {
-  countTasks,
   listSecurities,
   readAdjustFactors,
   readDailyRaw,
@@ -60,7 +59,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  service?.stop();
   service = null;
   db.close();
 });
@@ -279,7 +277,6 @@ describe('单只证券区间更新', () => {
     expect(readDerivedPeriods(db, '600519', 'weekly').length).toBeGreaterThan(0);
     expect(readDerivedPeriods(db, '600519', 'monthly').length).toBeGreaterThan(0);
     // 不经过任务机制
-    expect(countTasks(db).total).toBe(0);
   });
 
   it('起点无数据时通过日期探针续拉', async () => {
@@ -326,7 +323,25 @@ describe('单只证券区间更新', () => {
     expect(result.success).toBe(true);
     expect(result.barsWritten).toBe(5);
     expect(readDailyRaw(db, '000002')).toHaveLength(5);
-    expect(countTasks(db).total).toBe(0);
+  });
+
+  it('单只更新失败时 failed 仅含该证券一条', async () => {
+    seedSecurity('600519');
+    const sync = createService(new Set(CALENDAR), new Set(['600519']));
+
+    const result = await sync.updateKlineRange({
+      scope: 'stock',
+      stockCode: '600519',
+      startDate: '2024-01-08',
+      endDate: '2024-01-12',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.failedCount).toBe(1);
+    expect(result.failed).toHaveLength(1);
+    expect(result.failed?.[0]?.stockCode).toBe('600519');
+    expect(result.failed?.[0]?.stockName).toBe('证券600519');
+    expect(result.failed?.[0]?.error).toContain('模拟数据源失败');
   });
 });
 
@@ -460,7 +475,27 @@ describe('全市场区间更新', () => {
     expect(readDailyRaw(db, '600519')).toHaveLength(5);
     expect(readDailyRaw(db, '000001')).toHaveLength(0);
     expect(readDailyRaw(db, '000002')).toHaveLength(0);
-    expect(countTasks(db).total).toBe(0);
+  });
+
+  it('100 只失败时全量返回，failed 与 failedCount 均为 100', async () => {
+    // 100 只证券全部失败，验证失败清单不设条数上限
+    const codes = Array.from({ length: 100 }, (_, index) =>
+      String(index + 1).padStart(6, '0')
+    );
+    codes.forEach(code => seedSecurity(code));
+    const sync = createService(new Set(CALENDAR), new Set(codes));
+
+    const result = await sync.updateKlineRange({
+      scope: 'market',
+      startDate: '2024-01-08',
+      endDate: '2024-01-12',
+    });
+
+    expect(result.processed).toBe(100);
+    expect(result.failedCount).toBe(100);
+    expect(result.failed).toHaveLength(100);
+    expect(new Set(result.failed?.map(item => item.stockCode))).toEqual(new Set(codes));
+    expect(result.success).toBe(false);
   });
 
   it('指定退市范围时只遍历退市证券', async () => {
@@ -482,7 +517,6 @@ describe('全市场区间更新', () => {
     expect(result.success).toBe(true);
     expect(readDailyRaw(db, '000002')).toHaveLength(5);
     expect(readDailyRaw(db, '600519')).toHaveLength(0);
-    expect(countTasks(db).total).toBe(0);
   });
 
   it('退市证券无数据时按写入 0 条成功处理', async () => {
@@ -502,7 +536,6 @@ describe('全市场区间更新', () => {
     expect(result.failedCount).toBe(0);
     expect(result.barsWritten).toBe(0);
     expect(readDailyRaw(db, '000002')).toHaveLength(0);
-    expect(countTasks(db).total).toBe(0);
   });
 
   it('退市范围为空时返回可读错误', async () => {

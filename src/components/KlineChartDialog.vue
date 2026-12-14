@@ -52,7 +52,7 @@ void pricePrecision.value;
  */
 function buildEmptyMessage(adjust: '' | 'qfq', p: KlinePeriod): string {
   const adjustLabel = adjust === 'qfq' ? '前复权' : '不复权';
-  return `暂无${KLINE_PERIOD_LABELS[p]}${adjustLabel}数据，请先在行情数据页完成同步`;
+  return `暂无${KLINE_PERIOD_LABELS[p]}${adjustLabel}数据，请在「K线查看 → 行情更新」按区间补充`;
 }
 
 /**
@@ -211,7 +211,7 @@ onBeforeUnmount(() => {
 
         <div v-else-if="isEmpty" class="chart-empty">
           <span v-if="errorMsg" class="error-msg">{{ errorMsg }}</span>
-          <span v-else>行情库暂无该股票数据，请先在行情数据页完成同步</span>
+          <span v-else>本地行情库暂无该股票数据，请在「K线查看 → 行情更新」按区间补充</span>
         </div>
 
         <KlineChartPanel

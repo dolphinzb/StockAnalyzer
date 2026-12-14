@@ -1045,33 +1045,6 @@ export interface KlineAPI {
 
 // ==================== 全市场行情库（market_data.db） ====================
 
-/** 同步控制状态（meta.sync_control_state） */
-export type MarketSyncState = 'idle' | 'running' | 'completed' | 'failed';
-
-/** 同步运行模式 */
-export type MarketSyncMode = 'full' | 'incremental' | 'universe';
-
-/** 同步数据类型 */
-export type MarketDataKind =
-  | 'active_codes'
-  | 'delisted_codes'
-  | 'calendar'
-  | 'raw_daily';
-
-/** 失败任务（页面失败任务表） */
-export interface MarketFailedTask {
-  /** 任务键：`<stock_code>:<data_kind>` 或 `__MARKET__:<data_kind>` */
-  taskKey: string;
-  stockCode: string | null;
-  stockName: string | null;
-  dataKind: MarketDataKind;
-  /** 已自动重试次数 */
-  retryCount: number;
-  lastError: string | null;
-  /** 下次重试时间（ISO 字符串），无排期时为 null */
-  nextRetryAt: string | null;
-}
-
 /** 停复牌数据状态 */
 export type SuspensionDataState = 'ok' | 'stale' | 'unavailable';
 
@@ -1109,64 +1082,6 @@ export interface MarketSuspensionStatus {
   dataState: SuspensionDataState;
   /** 最近成功采集时间（ISO 字符串），从未成功为 null */
   updatedAt: string | null;
-}
-
-/** 行情库同步状态（market:sync:status 返回体） */
-export interface MarketSyncStatus {
-  state: MarketSyncState;
-  mode: MarketSyncMode | null;
-  total: number;
-  pending: number;
-  running: number;
-  success: number;
-  failed: number;
-  /**
-   * 真实待补任务的有效缺失首日最小值（YYYY-MM-DD）。
-   * 跳过已确认停牌覆盖的交易日，不含停牌覆盖任务。
-   */
-  earliestMissingDate: string | null;
-  /** 最新交易日（YYYY-MM-DD） */
-  latestTradeDate: string | null;
-  /** 真实待补任务数，不含停牌覆盖任务 */
-  incrementalTaskCount: number;
-  /** 来自停复牌事件的当日停牌数 */
-  suspendedCount: number;
-  /** 当日新增停牌数 */
-  newlySuspendedCount: number;
-  /** 当日复牌数 */
-  resumedCount: number;
-  /** 因已确认停牌覆盖而排除的任务数 */
-  suspensionCoveredTaskCount: number;
-  /** 停牌覆盖任务中最早的缺失首日（YYYY-MM-DD） */
-  suspensionCoveredEarliestDate: string | null;
-  /** 停复牌数据状态 */
-  suspensionDataState: SuspensionDataState;
-  /** 停复牌数据最近成功采集时间（ISO 字符串） */
-  suspensionDataUpdatedAt: string | null;
-  currentTaskKey: string | null;
-  currentStockCode: string | null;
-  currentStockName: string | null;
-  lastError: string | null;
-  /** 状态更新时间（ISO 字符串） */
-  updatedAt: string;
-  /** 失败任务列表（最多 50 条） */
-  failedTasks: MarketFailedTask[];
-}
-
-/** 单条真实待补任务明细（market:sync:pending-tasks 返回体） */
-export interface MarketPendingTaskItem {
-  /** 任务键：`代码:raw_daily` */
-  taskKey: string;
-  /** 6 位证券代码 */
-  stockCode: string;
-  /** 证券名称 */
-  stockName: string | null;
-  /** 证券类型：股票 / 场内基金 */
-  securityType: SecuritiesDirectoryType | null;
-  /** 最后一次成功日期（YYYY-MM-DD） */
-  lastSuccessDate: string | null;
-  /** 缺失起始日（YYYY-MM-DD），含停牌日 */
-  firstMissingDate: string | null;
 }
 
 /** 同步控制命令返回体 */
@@ -1408,7 +1323,7 @@ export interface MarketKlineUpdateResult {
   latestDate?: string | null;
   /** 本次记录的质量异常条数 */
   issueCount?: number;
-  /** 失败样例（最多保留若干条） */
+  /** 本次全部失败证券（不截断，长度与 failedCount 一致） */
   failed?: MarketKlineUpdateFailure[];
 }
 
@@ -1448,18 +1363,11 @@ export interface MarketKlineUpdateProgress {
   result?: MarketKlineUpdateResult;
 }
 
-/** 行情库管理 API（preload 暴露） */
+/** 行情库直连更新 API（preload 暴露） */
 export interface MarketDataAPI {
-  getStatus(): Promise<MarketSyncStatus>;
   /** 直接下载并更新交易日历，不创建任务、不修改同步控制状态 */
   refreshCalendar(): Promise<MarketCalendarRefreshResult>;
-  /** 真实待补任务明细（与 incrementalTaskCount 同口径） */
-  getPendingTasks(): Promise<MarketPendingTaskItem[]>;
-  startFullBackfill(): Promise<MarketSyncControlResult>;
-  refreshUniverse(): Promise<MarketSyncControlResult>;
-  runIncremental(): Promise<MarketSyncControlResult>;
-  retryFailed(): Promise<MarketSyncControlResult>;
-  /** 直连抓取名录与缺失行业并写入本地库，不经过任务调度 */
+  /** 直连抓取名录与缺失行业并写入本地库 */
   refreshSecurities(): Promise<SecuritiesRefreshResult>;
   /** 订阅直连更新的只读进度事件，返回取消订阅函数 */
   onRefreshProgress(callback: (progress: SecuritiesRefreshProgress) => void): () => void;

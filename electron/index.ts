@@ -52,9 +52,7 @@ import {
 import { closeMarketDatabase, getMarketDatabasePath, getMarketDb, initMarketDatabase } from './marketDatabase';
 import {
   createDefaultFetchText,
-  getMarketSyncService,
-  recoverInterruptedMarketSync,
-  stopMarketDataSync
+  getMarketSyncService
 } from './services/marketDataSyncService';
 import {
   cancelIndustrySync,
@@ -1007,37 +1005,6 @@ function assertKlinePeriod(period: unknown, required = false): KlinePeriod {
 
 // ==================== 行情库（market_data.db）IPC Handlers ====================
 
-/**
- * 行情库不可用时的状态兜底：页面能渲染错误，而不是收到未处理的异常
- */
-function emptyMarketSyncStatus(error: string): import('../shared/types').MarketSyncStatus {
-  return {
-    state: 'failed',
-    mode: null,
-    total: 0,
-    pending: 0,
-    running: 0,
-    success: 0,
-    failed: 0,
-    earliestMissingDate: null,
-    latestTradeDate: null,
-    incrementalTaskCount: 0,
-    suspendedCount: 0,
-    newlySuspendedCount: 0,
-    resumedCount: 0,
-    suspensionCoveredTaskCount: 0,
-    suspensionCoveredEarliestDate: null,
-    suspensionDataState: 'unavailable',
-    suspensionDataUpdatedAt: null,
-    currentTaskKey: null,
-    currentStockCode: null,
-    currentStockName: null,
-    lastError: error,
-    updatedAt: new Date().toISOString(),
-    failedTasks: [],
-  };
-}
-
 /** 停复牌状态不可用时的兜底 */
 function emptyMarketSuspensionStatus(): import('../shared/types').MarketSuspensionStatus {
   return {
@@ -1059,77 +1026,6 @@ handleValidated('market:calendar:refresh', SCHEMAS.marketCalendarRefresh, async 
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.error('IPC market:calendar:refresh error:', message);
-    return { success: false, error: message };
-  }
-});
-
-handleValidated('market:sync:status', SCHEMAS.marketSyncStatus, () => {
-  log.debug('IPC: market:sync:status');
-  try {
-    return getMarketSyncService().getStatus();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    log.error('IPC market:sync:status error:', message);
-    return emptyMarketSyncStatus(message);
-  }
-});
-
-handleValidated('market:sync:pending-tasks', SCHEMAS.marketSyncPendingTasks, () => {
-  log.debug('IPC: market:sync:pending-tasks');
-  try {
-    return getMarketSyncService().getPendingTasks();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    log.error('IPC market:sync:pending-tasks error:', message);
-    return [];
-  }
-});
-
-handleValidated('market:sync:start', SCHEMAS.marketSyncStart, async () => {
-  log.info('IPC: market:sync:start');
-  try {
-    return await getMarketSyncService().start();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    log.error('IPC market:sync:start error:', message);
-    return { success: false, error: message };
-  }
-});
-
-handleValidated('market:sync:refresh-universe', SCHEMAS.marketSyncRefreshUniverse, async () => {
-  log.info('IPC: market:sync:refresh-universe');
-  try {
-    const result = await getMarketSyncService().refreshUniverse();
-    // 刷新成功后自动补齐新增标的的行业，用户无需再点行业相关按钮
-    if (result.success) {
-      void syncIndustryAfterUniverseRefresh();
-    }
-    return result;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    log.error('IPC market:sync:refresh-universe error:', message);
-    return { success: false, error: message };
-  }
-});
-
-handleValidated('market:sync:incremental', SCHEMAS.marketSyncIncremental, async () => {
-  log.info('IPC: market:sync:incremental');
-  try {
-    return await getMarketSyncService().incremental();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    log.error('IPC market:sync:incremental error:', message);
-    return { success: false, error: message };
-  }
-});
-
-handleValidated('market:sync:retry-failed', SCHEMAS.marketSyncRetryFailed, async () => {
-  log.info('IPC: market:sync:retry-failed');
-  try {
-    return await getMarketSyncService().retryFailed();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    log.error('IPC market:sync:retry-failed error:', message);
     return { success: false, error: message };
   }
 });
@@ -1198,13 +1094,6 @@ handleValidated(
         success: false,
         scope: request.scope,
         error: 'K 线更新正在进行中，请等待完成后再试',
-      };
-    }
-    if (getMarketSyncService().isRunning()) {
-      return {
-        success: false,
-        scope: request.scope,
-        error: '行情库同步正在进行，请稍后再试',
       };
     }
     klineUpdating = true;
@@ -1403,31 +1292,6 @@ handleValidated('market:securities:refresh', SCHEMAS.marketSecuritiesRefresh, as
     securitiesRefreshing = false;
   }
 });
-
-/**
- * 证券池刷新完成后补齐行业
- *
- * 证券池刷新是异步调度的，刷新接口返回时名录可能尚未写完，
- * 因此先等待调度器空闲，再以 `missing` 模式补齐新增标的，避免读到旧名录。
- */
-async function syncIndustryAfterUniverseRefresh(): Promise<void> {
-  const deadline = Date.now() + 30 * 60 * 1000;
-  while (getMarketSyncService().isRunning() && Date.now() < deadline) {
-    await new Promise<void>(resolve => setTimeout(resolve, 2000));
-  }
-  if (isIndustrySyncRunning()) {
-    log.info('证券池刷新后跳过行业补齐：已有行业任务在执行');
-    return;
-  }
-  try {
-    await syncIndustries(getMarketDb(), { fetchText: getIndustryFetchText() }, { mode: 'missing' });
-  } catch (error) {
-    log.error(
-      '证券池刷新后补齐行业失败:',
-      error instanceof Error ? error.message : String(error)
-    );
-  }
-}
 
 /** 空覆盖率状态：行情库未初始化或查询失败时返回，避免界面崩溃 */
 function emptyIndustryStatus(error?: string): IndustrySyncStatus {
@@ -1637,7 +1501,6 @@ app.whenReady().then(async () => {
   // 行情库与业务库双轨：初始化失败只影响行情库页面，不阻断自选股等功能
   try {
     await initMarketDatabase();
-    recoverInterruptedMarketSync();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.error('行情库初始化失败:', error);
@@ -1686,7 +1549,6 @@ app.on('before-quit', () => {
   stopScheduler();
   stopBackupScheduler(); // 停止数据库备份调度器
   stopLogCleanupTimer(); // 停止日志清理定时器
-  stopMarketDataSync(); // 停止行情库同步调度
   closeDatabase();
   closeMarketDatabase();
 });

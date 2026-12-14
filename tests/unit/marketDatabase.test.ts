@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,7 +22,6 @@ vi.mock('electron-log', () => ({
 
 import {
   closeMarketDatabase,
-  exportMarketSnapshot,
   getMarketDatabasePath,
   getMarketDb,
   getMarketMeta,
@@ -32,7 +31,7 @@ import {
   queryMarketValue,
   setMarketMeta,
 } from '../../electron/marketDatabase';
-import { replaceTradingCalendar, saveSecurities } from '../../electron/services/marketRepository';
+import { saveSecurities } from '../../electron/services/marketRepository';
 
 let tempHome = '';
 
@@ -49,7 +48,7 @@ afterEach(() => {
 });
 
 describe('行情库初始化', () => {
-  it('新库创建全部表，user_version = 3，且不生成迁移前整库备份', async () => {
+  it('新库创建全部表，user_version = 4，且不生成迁移前整库备份', async () => {
     await initMarketDatabase();
 
     const dbPath = getMarketDatabasePath();
@@ -73,12 +72,11 @@ describe('行情库初始化', () => {
       'securities',
       'security_industry_sync_state',
       'suspension_events',
-      'sync_state',
       'trading_calendar',
     ]);
 
     const version = queryMarketValue<number>('PRAGMA user_version');
-    expect(Number(version)).toBe(3);
+    expect(Number(version)).toBe(4);
 
     // 行情库不做迁移前整库备份
     const backups = readdirSync(join(tempHome, '.stockanalyzer')).filter(name =>
@@ -102,7 +100,34 @@ describe('行情库初始化', () => {
     closeMarketDatabase();
     await initMarketDatabase();
 
-    expect(Number(queryMarketValue<number>('PRAGMA user_version'))).toBe(3);
+    expect(Number(queryMarketValue<number>('PRAGMA user_version'))).toBe(4);
+  });
+
+  it('v3 旧库升级到 v4 时删除 sync_state 并清理 meta 同步键', () => {
+    mkdirSync(join(tempHome, '.stockanalyzer'), { recursive: true });
+    const dbPath = getMarketDatabasePath();
+    const v3 = openMarketDatabase(dbPath, true);
+    v3.run('CREATE TABLE sync_state (task_key TEXT PRIMARY KEY, updated_at INTEGER)');
+    setMarketMeta(
+      { sync_control_state: 'completed', sync_mode: 'full', sync_rps: 5 },
+      v3
+    );
+    v3.run('PRAGMA user_version = 3');
+    v3.close();
+
+    const upgraded = openMarketDatabase(dbPath, false);
+    expect(
+      queryMarketRows(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_state'",
+        [],
+        upgraded
+      )
+    ).toHaveLength(0);
+    expect(getMarketMeta('sync_control_state', upgraded)).toBeNull();
+    expect(getMarketMeta('sync_mode', upgraded)).toBeNull();
+    expect(getMarketMeta('sync_rps', upgraded)).toBeNull();
+    expect(Number(queryMarketValue<number>('PRAGMA user_version', [], upgraded))).toBe(4);
+    upgraded.close();
   });
 
   it('新增行业列为空且不影响既有证券查询', async () => {
@@ -136,55 +161,3 @@ describe('行情库初始化', () => {
   });
 });
 
-describe('轻量快照导出', () => {
-  it('导出 meta / securities / sync_state / adjust_factors，并只保留最近 5 份', () => {
-    const dbPath = join(tempHome, '.stockanalyzer', 'market_data.db');
-    const db = openMarketDatabase(':memory:', true);
-
-    saveSecurities(
-      db,
-      [
-        {
-          code: '600519',
-          exchange: 'SH',
-          name: '贵州茅台',
-          listDate: '2001-08-27',
-          delistDate: null,
-          isActive: true,
-          codeSource: 'manual',
-          fetchedAt: 1,
-        },
-      ],
-      1
-    );
-    replaceTradingCalendar(db, ['2026-11-24'], 'test', 1);
-    setMarketMeta({ sync_control_state: 'completed' }, db);
-
-    const first = exportMarketSnapshot(db, dbPath);
-    const snapshot = JSON.parse(readFileSync(first, 'utf-8')) as Record<string, unknown>;
-    expect(Object.keys(snapshot)).toEqual(
-      expect.arrayContaining(['meta', 'securities', 'syncState', 'adjustFactors'])
-    );
-    expect(getMarketMeta('last_snapshot_at', db)).not.toBeNull();
-
-    // 轻量模式（同步结束时的自动快照）不导出全量因子行，只保留因子行数
-    const lightFile = exportMarketSnapshot(db, dbPath, { includeFactorRows: false });
-    const light = JSON.parse(readFileSync(lightFile, 'utf-8')) as {
-      adjustFactors: unknown[];
-      adjustFactorRows: number;
-    };
-    expect(light.adjustFactors).toEqual([]);
-    expect(light.adjustFactorRows).toBe(0);
-
-    for (let index = 0; index < 6; index += 1) {
-      exportMarketSnapshot(db, dbPath);
-    }
-
-    const files = readdirSync(join(tempHome, '.stockanalyzer', 'market-snapshots')).filter(name =>
-      name.endsWith('.json')
-    );
-    expect(files).toHaveLength(5);
-
-    db.close();
-  });
-});

@@ -310,7 +310,6 @@ function handleClose() {
   <Modal
     :model-value="true"
     :title="record ? '编辑交易记录' : '新增交易记录'"
-    width="400px"
     :close-on-overlay-click="false"
     @update:model-value="handleClose"
   >
@@ -348,7 +347,6 @@ function handleClose() {
             </button>
           </div>
         </div>
-        <span v-if="!record" class="helper-text">输入代码或名称，从本地证券名录中选择</span>
       </div>
 
       <div class="form-item">

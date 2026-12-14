@@ -190,11 +190,9 @@ describe('K 线区间更新入参校验', () => {
   });
 });
 
-describe('无入参的行情库同步通道', () => {
+describe('无入参的行情库直连通道', () => {
   it.each([
     ['market:calendar:refresh', SCHEMAS.marketCalendarRefresh],
-    ['market:sync:pending-tasks', SCHEMAS.marketSyncPendingTasks],
-    ['market:sync:refresh-universe', SCHEMAS.marketSyncRefreshUniverse],
     ['market:securities:refresh', SCHEMAS.marketSecuritiesRefresh],
     ['market:suspension:status', SCHEMAS.marketSuspensionStatus],
     ['market:suspension:refresh', SCHEMAS.marketSuspensionRefresh],

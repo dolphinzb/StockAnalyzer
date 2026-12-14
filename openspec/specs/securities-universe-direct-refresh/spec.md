@@ -4,7 +4,7 @@
 TBD - created by archiving change add-securities-directory-update. Update Purpose after archive.
 ## Requirements
 ### Requirement: 系统提供直连更新证券名录与行业的通道
-系统 SHALL 提供无入参 IPC 通道 `market:securities:refresh`，经 schema 校验后由主进程依次完成两件事：直接抓取远程证券名录并写入本地 `securities`；随后直接抓取 `securities` 中行业为空的个股并写入行业列。两步 MUST 在同一次调用内串行完成，返回后前端只需刷新一次表格。该通道 MUST NOT 创建 `sync_state` 任务、MUST NOT 修改同步控制状态、MUST NOT 启动日线调度器、MUST NOT 拉取日线或交易日历数据。
+系统 SHALL 提供无入参 IPC 通道 `market:securities:refresh`，经 schema 校验后由主进程依次完成两件事：直接抓取远程证券名录并写入本地 `securities`；随后直接抓取 `securities` 中行业为空的个股并写入行业列。两步 MUST 在同一次调用内串行完成，返回后前端只需刷新一次表格。该通道 MUST NOT 创建任务、MUST NOT 维护任何同步状态、MUST NOT 拉取日线或交易日历数据。
 
 #### Scenario: 成功抓取名录并补齐行业
 - **WHEN** 调用 `market:securities:refresh` 且至少一个远端名录来源返回有效数据
@@ -20,7 +20,7 @@ TBD - created by archiving change add-securities-directory-update. Update Purpos
 
 #### Scenario: 不产生任务调度副作用
 - **WHEN** `market:securities:refresh` 执行成功
-- **THEN** `sync_state` 中不新增任务、同步控制状态保持不变、日线调度器未被启动，且未请求 K 线或交易日历接口
+- **THEN** 系统不写入任何任务状态、不改变同步控制状态、不启动调度，且未请求 K 线或交易日历接口
 
 ### Requirement: 系统防止直连更新并发执行
 系统 SHALL 在直连更新进行时拒绝重复请求，并 MUST 返回「正在更新」的可读错误；同一进程 MUST NOT 同时执行两次名录与行业抓取写入。
@@ -46,7 +46,7 @@ TBD - created by archiving change add-securities-directory-update. Update Purpos
 
 #### Scenario: 进度事件不产生副作用
 - **WHEN** 进度事件被推送和订阅
-- **THEN** `sync_state` 与 `security_industry_sync_state` 均不发生变化，且不产生可取消的任务
+- **THEN** `securities` 与 `security_industry_sync_state` 之外的表不发生变化，且不产生可取消的任务
 
 ### Requirement: 直连更新推送结构化步骤进度
 `market:securities:refresh` 的进度事件 SHALL 包含完整 `steps` 快照。步骤 MUST 覆盖上交所名录、深交所名录、北交所名录、上交所基金名录、深交所基金名录、SDK 代码列表、上交所退市清单、深交所退市清单、北交所退市兜底、写入名录与补齐行业。每步 MUST 包含 `id`、`label`、`status`，完成或失败时 MUST 包含耗时，抓取或行业步骤 MUST 包含已处理数量，失败时 MUST 包含错误信息。

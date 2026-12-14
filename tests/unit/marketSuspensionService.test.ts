@@ -20,12 +20,9 @@ import { openMarketDatabase, type MarketDatabase } from '../../electron/marketDa
 import {
   closeSuspensionEventsForBars,
   getSuspensionMeta,
-  insertPendingTasks,
   listSuspensionEvents,
-  markTaskSuccess,
   replaceTradingCalendar,
   saveSecurities,
-  summarizeIncrementalTasks,
   upsertSuspensionEvents,
 } from '../../electron/services/marketRepository';
 import {
@@ -37,7 +34,6 @@ import type {
   SuspensionProvider,
 } from '../../electron/services/marketSuspensionProvider';
 import { parseEastmoneySuspensionPage } from '../../electron/services/marketSuspensionProvider';
-import { buildTaskKey } from '../../electron/services/marketSyncPolicy';
 
 const CALENDAR = [
   '2026-11-06',
@@ -90,16 +86,6 @@ function seedDb(): void {
     1
   );
   replaceTradingCalendar(db, CALENDAR, 'test', 1);
-  insertPendingTasks(
-    db,
-    [
-      { stockCode: '600519', dataKind: 'raw_daily' },
-      { stockCode: '000001', dataKind: 'raw_daily' },
-    ],
-    1
-  );
-  markTaskSuccess(db, buildTaskKey('600519', 'raw_daily'), '2026-11-09', 1);
-  markTaskSuccess(db, buildTaskKey('000001', 'raw_daily'), '2026-11-19', 1);
 }
 
 function event(
@@ -169,28 +155,6 @@ describe('停复牌刷新与当日状态', () => {
     expect(status.suspended[0].stockCode).toBe('600519');
     expect(status.resumed[0].stockCode).toBe('000001');
     expect(status.updatedAt).not.toBeNull();
-  });
-
-  it('只有停牌覆盖任务时汇总为 0 个真实缺口', async () => {
-    const service = createMarketSuspensionService({
-      db,
-      provider: providerWith(() => [event('600519', '2026-11-10')]),
-      now,
-      sleep,
-    });
-    await service.refresh(LATEST);
-
-    const events = listSuspensionEvents(db);
-    const summary = summarizeIncrementalTasks(db, LATEST, {
-      calendar: CALENDAR,
-      suspensionEvents: events,
-      suspensionDataState: 'ok',
-    });
-    expect(summary.activeTaskCount).toBe(2);
-    expect(summary.suspensionCoveredTaskCount).toBe(1);
-    expect(summary.suspensionCoveredEarliestDate).toBe('2026-11-10');
-    expect(summary.behindCount).toBe(1);
-    expect(summary.earliestGapStart).toBe('2026-11-20');
   });
 
   it('真实响应中的已复牌记录按明确截止时间关闭区间，未来停牌不入表', async () => {

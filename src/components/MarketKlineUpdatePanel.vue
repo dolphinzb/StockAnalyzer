@@ -419,11 +419,14 @@ onBeforeUnmount(() => {
         <template v-else>更新完成：该区间没有可写入的日线</template>
       </p>
       <p v-else>{{ result.error ?? error ?? '更新失败' }}</p>
-      <ul v-if="result.failed?.length" class="failure-list">
-        <li v-for="item in result.failed" :key="item.stockCode">
-          {{ item.stockCode }} {{ item.stockName ?? '' }}：{{ item.error }}
-        </li>
-      </ul>
+      <div v-if="result.failed?.length" class="failure-block">
+        <p class="failure-title">失败 {{ result.failed.length }} 只（全部列出）</p>
+        <ul class="failure-list">
+          <li v-for="item in result.failed" :key="item.stockCode">
+            {{ item.stockCode }} {{ item.stockName ?? '' }}：{{ item.error }}
+          </li>
+        </ul>
+      </div>
     </div>
 
     <p v-if="!running && error && !result" class="alert alert-danger">{{ error }}</p>
@@ -613,9 +616,26 @@ onBeforeUnmount(() => {
   }
 }
 
+.failure-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+}
+
+.failure-title {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--color-danger-dark);
+}
+
 .failure-list {
   margin: 0;
   padding-left: var(--space-4);
+  // 失败清单全量返回，用固定高度滚动避免长列表撑爆面板
+  max-height: 200px;
+  overflow-y: auto;
   font-size: var(--font-size-xs);
   word-break: break-all;
 }

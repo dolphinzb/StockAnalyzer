@@ -493,7 +493,7 @@ onBeforeUnmount(() => {
           <span>请先选择股票</span>
         </div>
         <div v-else-if="store.klines.length === 0 && store.currentStock !== null && !store.isDetecting" class="chart-placeholder">
-          <span>行情库暂无该股票数据，请先在行情数据页完成同步</span>
+          <span>本地行情库暂无该股票数据，请在「K线查看 → 行情更新」按区间补充</span>
         </div>
 
         <!-- 形态标注 Tooltip -->

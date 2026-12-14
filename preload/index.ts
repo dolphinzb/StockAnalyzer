@@ -305,15 +305,9 @@ const klineAPI: KlineAPI = {
     ipcRenderer.invoke('kline:get-trade-records', stockCode),
 };
 
-// 行情库同步 API（全市场行情库 market_data.db 的控制面）
+// 行情库直连更新 API（全市场行情库 market_data.db）
 const marketDataAPI: MarketDataAPI = {
-  getStatus: () => ipcRenderer.invoke('market:sync:status'),
   refreshCalendar: () => ipcRenderer.invoke('market:calendar:refresh'),
-  getPendingTasks: () => ipcRenderer.invoke('market:sync:pending-tasks'),
-  startFullBackfill: () => ipcRenderer.invoke('market:sync:start'),
-  refreshUniverse: () => ipcRenderer.invoke('market:sync:refresh-universe'),
-  runIncremental: () => ipcRenderer.invoke('market:sync:incremental'),
-  retryFailed: () => ipcRenderer.invoke('market:sync:retry-failed'),
   refreshSecurities: () => ipcRenderer.invoke('market:securities:refresh'),
   onRefreshProgress: (callback: (progress: SecuritiesRefreshProgress) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, progress: SecuritiesRefreshProgress) =>

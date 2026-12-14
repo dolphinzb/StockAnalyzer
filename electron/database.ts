@@ -69,11 +69,6 @@ export interface UpdateStockInput {
 const PROVIDER_IDS: QuoteProviderId[] = ['sina', 'eastmoney', 'tencent'];
 
 /**
- * MA 线条默认调色板，新增线条时按序取用
- */
-export const MA_PALETTE = ['#facc15', '#f472b6', '#38bdf8', '#a78bfa', '#4ade80', '#fb923c', '#22d3ee', '#f87171'];
-
-/**
  * 默认 MA 线条（深拷贝共享常量，避免外部引用改写默认值）
  */
 const DEFAULT_MA_LINES: MaLineConfig[] = JSON.parse(JSON.stringify(DEFAULT_MA_CONFIG.lines)) as MaLineConfig[];
@@ -625,12 +620,6 @@ export function getWatchlist(): WatchlistStock[] {
 export function getWatchlistById(id: number): WatchlistStock | null {
   const rows = queryRows(`SELECT ${WATCHLIST_SELECT_COLUMNS} FROM watchlist_stocks WHERE id = ?`, [id]);
   return rows.length > 0 ? rowToWatchlistStock(rows[0]) : null;
-}
-
-export function getEnabledStocks(): WatchlistStock[] {
-  return queryRows(
-    `SELECT ${WATCHLIST_SELECT_COLUMNS} FROM watchlist_stocks WHERE monitor_enabled = 1 ORDER BY sort_order ASC, id ASC`
-  ).map(rowToWatchlistStock);
 }
 
 export function getStockByCode(stockCode: string): WatchlistStock | null {

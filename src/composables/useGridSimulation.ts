@@ -711,11 +711,3 @@ function buildEmptyResult(
     tradeCount: 0
   };
 }
-
-export function useGridSimulation() {
-  return {
-    generateGridLevels,
-    calcFee,
-    runGridSimulation
-  };
-}

@@ -46,30 +46,6 @@ export function lastWeekdayYmd(today: Date = new Date()): string {
 }
 
 /**
- * 判断今天是否为交易日
- * 优先使用行情库交易日历，不可用时回退到周末排除规则
- * @returns 是否为交易日
- */
-export async function isTradingDay(): Promise<boolean> {
-  const today = localDateYmd();
-
-  try {
-    const calendar = getTradingCalendarCached(getMarketDb());
-    const iso = `${today.slice(0, 4)}-${today.slice(4, 6)}-${today.slice(6, 8)}`;
-    const isOpen = calendar.includes(iso);
-
-    log.debug(`交易日历查询: ${iso}, isOpen=${isOpen}`);
-    return isOpen;
-  } catch (error) {
-    log.warn(
-      `交易日历不可用，使用周末排除规则: ${error instanceof Error ? error.message : String(error)}`
-    );
-    const day = new Date().getDay();
-    return day !== 0 && day !== 6;
-  }
-}
-
-/**
  * 获取最近交易日：交易日历中不晚于「今天」的最后一天（本地时区口径）
  * 回退（任一情况都记 warn，且不得把过期日历的末条当作终点）：
  * - 日历为空
@@ -110,9 +86,4 @@ export async function getLastTradingDay(today: Date = new Date()): Promise<strin
     );
     return lastWeekdayYmd(today);
   }
-}
-
-/** 清空交易日历缓存（兼容既有调用点；统一失效入口的别名） */
-export function resetTradingCalendarCache(): void {
-  invalidateTradingCalendarCache();
 }

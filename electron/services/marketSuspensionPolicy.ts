@@ -4,10 +4,6 @@
  * 本模块只做纯函数计算，不访问数据库/网络，便于单测覆盖边界条件。
  */
 
-import { previousTradingDay } from './marketSyncPolicy';
-
-/** 停复牌内置数据源标识 */
-export const SUSPENSION_SOURCE = 'eastmoney_tfp';
 /** 首次启用时回补的交易日数量 */
 export const SUSPENSION_BOOTSTRAP_TRADING_DAYS = 30;
 /** 单次刷新最多处理的交易日数量，避免异常游标导致无界请求 */
@@ -134,14 +130,4 @@ export function resolveRefreshDates(
     return [];
   }
   return dates.slice(-Math.max(1, maxDays));
-}
-
-/**
- * 取游标之前的最近交易日；用于当日新增/复牌比较。
- */
-export function previousTradeDate(
-  calendar: readonly string[],
-  latestTradeDate: string
-): string | null {
-  return previousTradingDay(calendar, latestTradeDate);
 }

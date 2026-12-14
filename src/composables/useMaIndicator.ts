@@ -1,16 +1,11 @@
-import { computed, onUnmounted, ref, type Ref } from 'vue';
+import { computed, onUnmounted, ref } from 'vue';
 import { computeMaSeries } from '../../shared/indicators/ma';
 import {
-  DEFAULT_INDICATORS_CONFIG,
   type IndicatorsConfig,
   type MaLineConfig,
   type MaSeries,
 } from '../../shared/types';
-import {
-  __resetIndicatorConfigForTests,
-  __setIndicatorsForTests,
-  useIndicatorConfig,
-} from './useIndicatorConfig';
+import { useIndicatorConfig } from './useIndicatorConfig';
 
 const PALETTE = ['#facc15', '#f472b6', '#38bdf8', '#a78bfa', '#34d399', '#fb923c', '#60a5fa', '#e879f9'];
 
@@ -87,17 +82,4 @@ export function useMaIndicator() {
     config: indicator.config,
     saveIndicators: indicator.saveIndicators,
   };
-}
-
-export function __resetMaIndicatorStateForTests(): void {
-  __resetIndicatorConfigForTests();
-}
-
-export function __setMaLinesForTests(lines: MaLineConfig[]): Ref<MaLineConfig[]> {
-  const config: IndicatorsConfig = {
-    ...JSON.parse(JSON.stringify(DEFAULT_INDICATORS_CONFIG)) as IndicatorsConfig,
-    ma: { lines: cloneLines(lines) },
-  };
-  __setIndicatorsForTests(config);
-  return ref(cloneLines(lines));
 }

@@ -159,18 +159,6 @@ export function isHfqFactorJump(previous: HfqFactorPoint, next: HfqFactorPoint):
   return Math.abs(next.hfqFactor / previous.hfqFactor - 1) > threshold;
 }
 
-/**
- * 判断区间内是否发生除权除息（相邻点按日期升序传入）
- */
-export function detectCorporateAction(points: readonly HfqFactorPoint[]): boolean {
-  for (let index = 1; index < points.length; index += 1) {
-    if (isHfqFactorJump(points[index - 1], points[index])) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /** 同步服务依赖（测试可全部注入） */
 export interface MarketSyncDeps {
   db: MarketDatabase;

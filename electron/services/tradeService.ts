@@ -5,7 +5,6 @@ import { isFund } from '../../shared/utils/securities';
 export const TRADE_FEE_RATE = 0.0003;
 export const MIN_FEE = 5;
 export const TRANSFER_FEE_RATE = 0.00001;  // 过户费率 0.001% (十万分之一)，沪深两市双向收取
-export const SHENZHEN_STAMP_TAX_RATE = 0.0005;  // 印花税率 0.05% (万分之五)，仅卖出收取（2023年8月28日起实施）
 export const SHANGHAI_STAMP_TAX_RATE = 0.0005;  // 印花税率 0.05% (万分之五)，仅卖出收取（2023年8月28日起实施）
 
 export type Exchange = 'SHENZHEN' | 'SHANGHAI' | 'BEIJING';

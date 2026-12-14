@@ -90,8 +90,3 @@ export function checkAndTriggerAlert(stock: WatchlistStock, currentPrice: number
 
   log.info(`Alert triggered: ${alertType} for ${stock.stockCode} at ${currentPrice}`);
 }
-
-export function clearAlertDebounce(): void {
-  alertDebounceMap.clear();
-  log.debug('Alert debounce map cleared');
-}

@@ -739,8 +739,3 @@ export function registerLastRun(request: ResolvedPatternSimilarityRequest, hits:
 export function getLastRunHits(): SimilarityHit[] | null {
   return lastRun ? lastRun.hits : null;
 }
-
-/** 命中中位数（供测试/页面复用的便捷函数） */
-export function medianOf(values: readonly number[]): number | null {
-  return percentile([...values].sort((a, b) => a - b), 50);
-}

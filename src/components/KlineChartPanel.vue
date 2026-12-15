@@ -6,7 +6,7 @@
  * 悬停 tooltip、指标图例与指标设置弹窗、指标序列计算触发。
  * 数据获取与加载/空态、周期复权控件、证券搜索由宿主负责。
  */
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useKlineChart, type ChartZone, type KlineTooltipInfo, type TooltipInfo } from '../composables/useKlineChart';
 import { useIndicatorConfig } from '../composables/useIndicatorConfig';
 import { computeIndicatorSeries, type IndicatorBundle } from '../../shared/indicators';
@@ -39,6 +39,8 @@ const props = withDefaults(defineProps<{
   patternHits?: PatternHit[];
   /** 区间高亮（形态窗口 / 后续区间） */
   zones?: ChartZone[];
+  /** 数据应用后需要居中的 K 线索引（-1 / null 表示不滚动） */
+  focusIndex?: number | null;
   /** 交易记录 */
   trades?: TradeRecord[];
 }>(), {
@@ -47,6 +49,7 @@ const props = withDefaults(defineProps<{
   showPatternMarkers: false,
   patternHits: () => [],
   zones: () => [],
+  focusIndex: null,
   trades: () => [],
 });
 
@@ -79,13 +82,57 @@ function applyData(): void {
   chart.setZones(props.zones);
 }
 
+/**
+ * 数据应用后定位到指定 K 线索引
+ *
+ * `chart.setData` 会把视图重置到最新数据，因此定位必须放在 setData 之后；
+ * 宿主若在 props 更新后的下一个 tick 直接调用 scrollToIndex，可能早于本组件的 setData，
+ * 导致定位被随后的 setData 覆盖（表现为始终显示最新 K 线）。
+ */
+function focusChart(): void {
+  const index = props.focusIndex;
+  if (index == null || index < 0 || index >= props.klines.length) {
+    return;
+  }
+  chart.scrollToIndex(index);
+}
+
+/** 下一帧再定位：此时容器已完成布局，canvas 宽度可用 */
+let focusRaf: number | null = null;
+
+function scheduleFocus(): void {
+  if (focusRaf !== null) {
+    cancelAnimationFrame(focusRaf);
+  }
+  if (typeof requestAnimationFrame !== 'function') {
+    focusChart();
+    return;
+  }
+  focusRaf = requestAnimationFrame(() => {
+    focusRaf = null;
+    focusChart();
+  });
+}
+
 watch(
   [() => props.klines, () => props.period, () => props.trades, () => props.showTradeMarkers],
   async () => {
     await nextTick();
     applyData();
+    scheduleFocus();
   },
   { immediate: true },
+);
+
+// 首次挂载时 watcher 的 nextTick 可能早于容器布局，挂载后再补一次定位
+onMounted(() => {
+  scheduleFocus();
+});
+
+// 仅目标索引变化（数据未变）时也需要重新定位
+watch(
+  () => props.focusIndex,
+  () => scheduleFocus(),
 );
 
 watch(
@@ -252,6 +299,10 @@ defineExpose({
 });
 
 onBeforeUnmount(() => {
+  if (focusRaf !== null) {
+    cancelAnimationFrame(focusRaf);
+    focusRaf = null;
+  }
   chart.destroy();
 });
 </script>

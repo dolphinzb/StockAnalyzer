@@ -86,6 +86,17 @@ async function onSectionToggle(key: SectionKey, event: Event): Promise<void> {
   if (key !== 'current' && key !== 'preview') return;
   await nextTick();
   (key === 'current' ? currentPanel : previewPanel).value?.drawChart();
+  // 预览区在折叠状态下宽度为 0，展开后需要重新定位到命中片段；
+  // 数据加载完成时若区块仍折叠，也会在这里补一次定位。
+  if (key === 'preview') {
+    const hit = store.selectedHit;
+    const index = hit
+      ? previewKlines.value.findIndex(kline => kline.tradeDate === hit.startDate)
+      : -1;
+    if (index >= 0) {
+      previewPanel.value?.scrollToIndex(index);
+    }
+  }
 }
 
 /** 命中片段高亮配色：形态窗口 / 后续区间 */
@@ -292,12 +303,8 @@ async function loadPreview(hit: SimilarityHit | null): Promise<void> {
   try {
     const bars = await window.klineAPI.getChartData(hit.stockCode, 'qfq', 'd');
     previewKlines.value = toKlineData(bars, hit.stockCode);
-    // 图表在 nextTick 后才应用新数据，滚动定位必须等一帧
-    await nextTick();
-    const start = previewWindowIndex.value;
-    if (start >= 0) {
-      previewPanel.value?.scrollToIndex(start);
-    }
+    // 定位交给 KlineChartPanel 在 setData 之后执行：
+    // 这里直接 scrollToIndex 可能早于图表应用新数据，随后被 setData 重置到最新行情
   } catch (caught) {
     previewKlines.value = [];
     previewError.value = caught instanceof Error ? caught.message : String(caught);
@@ -745,6 +752,7 @@ onBeforeUnmount(() => {
           :stock-code="store.selectedHit.stockCode"
           height-mode="fixed"
           :zones="previewZones"
+          :focus-index="previewWindowIndex"
         />
       </div>
     </details>

@@ -120,8 +120,6 @@ const DERIVED_TABLES: Record<MarketPeriod, string> = {
 export const DERIVED_SOURCE = 'derived:kline_daily_raw';
 /** 因子数据源标识 */
 export const FACTOR_SOURCE = 'derived:sohu_hisHq';
-/** Pseudo code 占位（证券名缺失时） */
-export const UNKNOWN_SECURITY_NAME = '未知证券';
 
 /** 代码来源优先级：manual > 退市清单 > 交易所在市名录 > sdk 兜底 */
 const CODE_SOURCE_RANK: Record<MarketCodeSource, number> = {
@@ -874,24 +872,6 @@ export function readLatestRawClose(db: MarketDatabase, stockCode: string): numbe
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-/** 读取某股票原始日线的最早/最晚交易日 */
-export function getRawDateRange(
-  db: MarketDatabase,
-  stockCode: string
-): { earliest: string | null; latest: string | null } {
-  const rows = queryMarketRows(
-    'SELECT MIN(trade_date), MAX(trade_date) FROM kline_daily_raw WHERE stock_code = ?',
-    [stockCode],
-    db
-  );
-  if (rows.length === 0) {
-    return { earliest: null, latest: null };
-  }
-  return {
-    earliest: rows[0][0] === null ? null : String(rows[0][0]),
-    latest: rows[0][1] === null ? null : String(rows[0][1]),
-  };
-}
 
 /**
  * 读取某股票早于指定日期的最后一根原始日线日期
@@ -1005,13 +985,6 @@ function insertFactors(
       db
     );
   }
-}
-
-/** 因子数量 */
-export function countAdjustFactors(db: MarketDatabase, stockCode: string): number {
-  return Number(
-    queryMarketValue<number>('SELECT COUNT(*) FROM adjust_factors WHERE stock_code = ?', [stockCode], db) ?? 0
-  );
 }
 
 /** 读取某股票某复权类型的最近一个因子值（无记录返回 null） */

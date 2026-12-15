@@ -6,15 +6,6 @@
  */
 
 /**
- * 并发默认值与上限
- *
- * 全量回填约 1.7 万个任务，并发太小会显著拉长总耗时；并发只负责同时在途的任务数，
- * 真实请求速率仍由下方滑动窗口独立约束。
- */
-export const DEFAULT_CONCURRENCY = 10;
-export const MAX_CONCURRENCY = 15;
-
-/**
  * 请求速率默认值与上限（req/s）
  *
  * 默认 3 req/s，对应 333ms 最小请求间隔。
@@ -44,16 +35,6 @@ export const SOHU_BATCH_SIZE = 50;
 export const SOHU_BATCH_ENABLED = true;
 /** 搜狐批量预取：最多自动重试 3 次（初始请求 + 3 次重试 = 最多 4 次请求） */
 export const SOHU_BATCH_MAX_RETRIES = 3;
-
-/**
- * 并发数归一化：非法值回落默认值，超过上限收敛到上限
- */
-export function clampConcurrency(value?: number | null): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
-    return DEFAULT_CONCURRENCY;
-  }
-  return Math.min(Math.floor(value), MAX_CONCURRENCY);
-}
 
 /**
  * 请求速率归一化：非法值回落默认值，超过上限收敛到上限

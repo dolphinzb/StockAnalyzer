@@ -26,11 +26,6 @@ export interface SqliteLogger {
 
 let sqliteLogger: SqliteLogger = { debug: () => {} };
 
-/** 注入日志器；传 null 恢复为 no-op（worker 场景） */
-export function setSqliteLogger(next: SqliteLogger | null): void {
-  sqliteLogger = next ?? { debug: () => {} };
-}
-
 /** 查询结果（列名 + 行数组，便于业务层按行下标取值） */
 export interface SqlQueryResult {
   columns: string[];
@@ -150,11 +145,4 @@ export class SqliteDatabase implements DatabaseLike {
   close(): void {
     this.db.close();
   }
-}
-
-/**
- * 创建内存数据库（测试用，接口与文件库一致）
- */
-export function createMemoryDatabase(): SqliteDatabase {
-  return new SqliteDatabase(':memory:');
 }

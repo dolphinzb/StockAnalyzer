@@ -2,7 +2,7 @@
  * 测试辅助函数
  * 为各形态测试构造标准 K 线数据
  */
-import type { KlineData, PatternContext, TrendInfo, PatternDefinition } from '../../../shared/types';
+import type { KlineData, PatternContext } from '../../../shared/types';
 import { computeTrend } from '../../../shared/patterns/_lib/trend';
 
 /**
@@ -75,31 +75,4 @@ export function mkUptrend(count: number, startPrice = 10, step = 0.5): KlineData
 export function makeCtx(candles: KlineData[], index: number): PatternContext {
   const trend = computeTrend(candles, index);
   return { candles, index, trend };
-}
-
-/**
- * 构造 PatternContext 但 trend 由调用方指定（用于"反向趋势"测试）
- */
-export function makeCtxWithTrend(candles: KlineData[], index: number, trend: TrendInfo): PatternContext {
-  return { candles, index, trend };
-}
-
-/**
- * 触发 detector 并断言命中
- */
-export function expectHit(def: PatternDefinition, candles: KlineData[], index?: number): void {
-  const idx = index ?? candles.length - 1;
-  const ctx = makeCtx(candles, idx);
-  const hit = def.detector(ctx);
-  expect(hit, `expected pattern "${def.code}" to hit at index ${idx}`).not.toBeNull();
-}
-
-/**
- * 触发 detector 并断言未命中
- */
-export function expectMiss(def: PatternDefinition, candles: KlineData[], index?: number): void {
-  const idx = index ?? candles.length - 1;
-  const ctx = makeCtx(candles, idx);
-  const hit = def.detector(ctx);
-  expect(hit, `expected pattern "${def.code}" to miss at index ${idx}`).toBeNull();
 }

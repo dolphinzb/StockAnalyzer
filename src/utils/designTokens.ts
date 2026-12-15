@@ -69,8 +69,3 @@ export function token(name: string, fallback?: string): string {
   if (value) cache.set(name, value);
   return value;
 }
-
-/** 清空缓存（引入暗色主题等需要重新取值的场景调用） */
-export function clearTokenCache(): void {
-  cache.clear();
-}

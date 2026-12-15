@@ -529,7 +529,3 @@ export function stopScheduler(): void {
     log.info('Scheduler stopped');
   }
 }
-
-export function isSchedulerRunning(): boolean {
-  return schedulerInterval !== null;
-}

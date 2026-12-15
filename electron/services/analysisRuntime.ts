@@ -47,19 +47,6 @@ let active: ActiveRun | null = null;
 let lastCompleted: { requestId: string; result: PatternSimilarityResult; hits: SimilarityHit[] } | null =
   null;
 
-export function getLastCompletedAnalysis(): {
-  requestId: string;
-  result: PatternSimilarityResult;
-  hits: SimilarityHit[];
-} | null {
-  return lastCompleted;
-}
-
-/** 当前是否有检索在运行 */
-export function hasActiveAnalysisRun(): boolean {
-  return active !== null;
-}
-
 function describeWorkerError(kind: AnalysisWorkerErrorKind, message: string): string {
   if (kind === 'oom') {
     return `检索进程内存超限（${WORKER_HEAP_LIMIT_MB} MB），请提高相似度门槛或缩小检索范围后重试`;

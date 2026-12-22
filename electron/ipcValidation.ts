@@ -177,6 +177,14 @@ export const v = {
   optional: <T>(inner: Validator<T>, fallback: T | undefined): Validator<T | undefined> => (value) =>
     value === undefined || value === null ? fallback : inner(value),
 
+  /** 可缺省但保留 null 语义：undefined / null 原样透传，其余交给内层校验 */
+  optionalNullable: <T>(inner: Validator<T>): Validator<T | null | undefined> => (value) => {
+    if (value === undefined || value === null) {
+      return value;
+    }
+    return inner(value);
+  },
+
   /** 不校验具体类型，仅用于既有 UI 可能传多种形态的可选字段 */
   unknown: (): Validator<unknown> => (value) => value,
 };
@@ -488,8 +496,16 @@ export const SCHEMAS = {
       // 现有 UI 允许纯数字或带 sh/sz/bj 前缀的代码，这里只约束字符集，避免误拒历史写法
       stockCode: v.string('input.stockCode', { minLength: 1, maxLength: 32, pattern: /^[a-zA-Z0-9]+$/ }),
       stockName: v.string('input.stockName', { minLength: 1, maxLength: 64 }),
-      buyThreshold: v.number('input.buyThreshold'),
-      sellThreshold: v.number('input.sellThreshold'),
+      buyThreshold: v.optionalNullable(v.number('input.buyThreshold', { positive: true })),
+      sellThreshold: v.optionalNullable(v.number('input.sellThreshold', { positive: true })),
+    }),
+  ],
+  watchlistUpdate: [
+    v.number('id', { integer: true, min: 1 }),
+    v.object('updates', {
+      buyThreshold: v.optionalNullable(v.number('updates.buyThreshold', { positive: true })),
+      sellThreshold: v.optionalNullable(v.number('updates.sellThreshold', { positive: true })),
+      monitorEnabled: v.optional(v.boolean('updates.monitorEnabled'), undefined),
     }),
   ],
   klineGetTradeRecords: [v.string('stockCode', { minLength: 1, maxLength: 32 })],

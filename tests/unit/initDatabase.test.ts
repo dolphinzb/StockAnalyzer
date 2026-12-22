@@ -87,10 +87,73 @@ describe('数据库初始化', () => {
 
     const filePath = join(tempHome, '.stockanalyzer', 'stockanalyzer.db');
     expect(existsSync(filePath)).toBe(true);
-    expect(await readUserVersion(filePath)).toBe(1);
+    expect(await readUserVersion(filePath)).toBe(2);
 
     addStock({ stockCode: '600519', stockName: '贵州茅台', buyThreshold: 10, sellThreshold: 20 });
     expect(getWatchlist()).toHaveLength(1);
+  });
+
+  it('新库允许新增空阈值自选股并保留 null', async () => {
+    const { addStock, getWatchlist, initDatabase } = await import('../../electron/database');
+
+    await initDatabase();
+
+    const added = addStock({
+      stockCode: '000001',
+      stockName: '平安银行',
+      buyThreshold: null,
+      sellThreshold: null,
+    });
+    expect(added.buyThreshold).toBeNull();
+    expect(added.sellThreshold).toBeNull();
+    expect(added.monitorEnabled).toBe(false);
+    expect(getWatchlist()[0]).toMatchObject({
+      buyThreshold: null,
+      sellThreshold: null,
+    });
+  });
+
+  it('阈值成对规则与开启监控校验在主进程数据层生效', async () => {
+    const { addStock, getStockByCode, initDatabase, updateStock } = await import(
+      '../../electron/database'
+    );
+
+    await initDatabase();
+
+    expect(() =>
+      addStock({ stockCode: '600001', stockName: '只填上限', buyThreshold: null, sellThreshold: 20 })
+    ).toThrow(/INVALID_THRESHOLD/);
+    expect(() =>
+      addStock({ stockCode: '600002', stockName: '关系非法', buyThreshold: 20, sellThreshold: 10 })
+    ).toThrow(/INVALID_THRESHOLD/);
+
+    const stock = addStock({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      buyThreshold: null,
+      sellThreshold: null,
+    });
+
+    expect(() => updateStock(stock.id, { monitorEnabled: true })).toThrow(/INVALID_THRESHOLD/);
+    expect(getStockByCode('600519')?.monitorEnabled).toBe(false);
+
+    updateStock(stock.id, { buyThreshold: 10, sellThreshold: 20 });
+    expect(updateStock(stock.id, { monitorEnabled: true })?.monitorEnabled).toBe(true);
+
+    expect(() =>
+      updateStock(stock.id, { buyThreshold: null, sellThreshold: null })
+    ).toThrow(/INVALID_THRESHOLD/);
+    expect(getStockByCode('600519')).toMatchObject({
+      buyThreshold: 10,
+      sellThreshold: 20,
+      monitorEnabled: true,
+    });
+
+    expect(() => updateStock(stock.id, { buyThreshold: 25 })).toThrow(/INVALID_THRESHOLD/);
+
+    updateStock(stock.id, { monitorEnabled: false });
+    const cleared = updateStock(stock.id, { buyThreshold: null, sellThreshold: null });
+    expect(cleared).toMatchObject({ buyThreshold: null, sellThreshold: null, monitorEnabled: false });
   });
 
   it('存量库首次启动写入基线版本并生成迁移备份', async () => {
@@ -99,7 +162,7 @@ describe('数据库初始化', () => {
 
     await initDatabase();
 
-    expect(await readUserVersion(filePath)).toBe(1);
+    expect(await readUserVersion(filePath)).toBe(2);
 
     const backups = readdirSync(join(tempHome, '.stockanalyzer')).filter(name =>
       name.startsWith('stockanalyzer.db.bak-')
@@ -113,14 +176,14 @@ describe('数据库初始化', () => {
     first.closeDatabase();
 
     const filePath = join(tempHome, '.stockanalyzer', 'stockanalyzer.db');
-    expect(await readUserVersion(filePath)).toBe(1);
+    expect(await readUserVersion(filePath)).toBe(2);
 
     vi.resetModules();
     const second = await import('../../electron/database');
     await second.initDatabase();
     second.closeDatabase();
 
-    expect(await readUserVersion(filePath)).toBe(1);
+    expect(await readUserVersion(filePath)).toBe(2);
     const backups = readdirSync(join(tempHome, '.stockanalyzer')).filter(name =>
       name.startsWith('stockanalyzer.db.bak-')
     );

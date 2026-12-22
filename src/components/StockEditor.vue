@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import Modal from './Modal.vue';
+import { validateThresholdState } from '../../shared/utils/watchlistThresholds';
 import type { AddStockInput, WatchlistStock, PositionAPI } from '../types';
 
 // 声明全局 window 类型，包含 positionApi
@@ -72,8 +73,8 @@ watch(() => props.stock, (newStock) => {
   if (newStock) {
     stockCode.value = newStock.stockCode;
     stockName.value = newStock.stockName;
-    buyThreshold.value = newStock.buyThreshold;
-    sellThreshold.value = newStock.sellThreshold;
+    buyThreshold.value = newStock.buyThreshold ?? '';
+    sellThreshold.value = newStock.sellThreshold ?? '';
   } else if (hasPrefill.value) {
     stockCode.value = props.initialStockCode ?? '';
     stockName.value = props.initialStockName ?? '';
@@ -88,6 +89,17 @@ watch(() => props.stock, (newStock) => {
   errorMessage.value = '';
 }, { immediate: true });
 
+function parseThresholdInput(value: number | string): number | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') {
+      return null;
+    }
+    return Number(trimmed);
+  }
+  return value;
+}
+
 function validateForm(): boolean {
   if (!stockCode.value.trim()) {
     errorMessage.value = '请输入股票代码';
@@ -97,18 +109,11 @@ function validateForm(): boolean {
     errorMessage.value = '请输入股票名称';
     return false;
   }
-  const buy = Number(buyThreshold.value);
-  const sell = Number(sellThreshold.value);
-  if (isNaN(buy) || buy <= 0) {
-    errorMessage.value = '请输入有效的买入阈值';
-    return false;
-  }
-  if (isNaN(sell) || sell <= 0) {
-    errorMessage.value = '请输入有效的卖出阈值';
-    return false;
-  }
-  if (sell <= buy) {
-    errorMessage.value = '卖出阈值必须高于买入阈值';
+  const buy = parseThresholdInput(buyThreshold.value);
+  const sell = parseThresholdInput(sellThreshold.value);
+  const thresholdError = validateThresholdState(buy, sell, props.stock?.monitorEnabled ?? false);
+  if (thresholdError) {
+    errorMessage.value = thresholdError;
     return false;
   }
   return true;
@@ -123,8 +128,8 @@ async function handleSubmit() {
     emit('save', {
       stockCode: stockCode.value.trim(),
       stockName: stockName.value.trim(),
-      buyThreshold: Number(buyThreshold.value),
-      sellThreshold: Number(sellThreshold.value),
+      buyThreshold: parseThresholdInput(buyThreshold.value),
+      sellThreshold: parseThresholdInput(sellThreshold.value),
     });
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '保存失败';

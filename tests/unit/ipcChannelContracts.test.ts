@@ -91,6 +91,12 @@ const cases: ChannelCase[] = [
     goodArgs: [{ stockCode: '000001', stockName: '测试', buyThreshold: 1, sellThreshold: 2 }],
   },
   {
+    channel: 'watchlist:update',
+    schema: SCHEMAS.watchlistUpdate,
+    badArgs: [1, { monitorEnabled: 'yes' }],
+    goodArgs: [1, { buyThreshold: null, sellThreshold: null, monitorEnabled: true }],
+  },
+  {
     channel: 'kline:get-trade-records',
     schema: SCHEMAS.klineGetTradeRecords,
     badArgs: [123],

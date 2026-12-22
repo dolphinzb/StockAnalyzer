@@ -2,6 +2,7 @@
 import AppIcon from './ui/AppIcon.vue';
 import { computed } from 'vue';
 import { useWatchlistStore } from '../stores/watchlist';
+import { getThresholdPriceHighlight } from '../../shared/utils/watchlistThresholds';
 import type { PriceUpdate, WatchlistStock } from '../types';
 import { formatPrice, formatChange, formatChangePercent } from '../utils/formatPrice';
 
@@ -26,9 +27,8 @@ function handleDelete() {
   emit('delete', props.stock.id);
 }
 
-function handleToggleMonitor(event: Event) {
-  const target = event.target as HTMLInputElement;
-  emit('toggleMonitor', props.stock.id, target.checked);
+function handleToggleMonitor() {
+  emit('toggleMonitor', props.stock.id, !props.stock.monitorEnabled);
 }
 
 /** 处理股票名称点击，弹出K线图 */
@@ -58,16 +58,7 @@ function formatChangePercentWithCode(value: number | null): string {
 }
 
 function getPriceColorClass(price: number | null): string {
-  if (price === null || price === undefined) {
-    return '';
-  }
-  if (price >= props.stock.sellThreshold) {
-    return 'price-sell';
-  }
-  if (price <= props.stock.buyThreshold) {
-    return 'price-buy';
-  }
-  return '';
+  return getThresholdPriceHighlight(price, props.stock.buyThreshold, props.stock.sellThreshold);
 }
 
 /** 涨跌颜色：A股红涨绿跌 */
@@ -97,7 +88,7 @@ function getChangeColorClass(value: number | null): string {
         <input
           type="checkbox"
           :checked="stock.monitorEnabled"
-          @change="handleToggleMonitor"
+          @click.prevent="handleToggleMonitor"
         />
         <span class="slider"></span>
       </label>

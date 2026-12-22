@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { SqliteDatabase, type DatabaseLike as Database } from '../../electron/sqliteEngine';
@@ -65,10 +65,10 @@ describe('迁移执行器', () => {
     const result = runMigrations(database, { isNewDatabase: true });
 
     expect(result.fromVersion).toBe(0);
-    expect(result.toVersion).toBe(1);
-    expect(result.applied.map(migration => migration.version)).toEqual([1]);
+    expect(result.toVersion).toBe(2);
+    expect(result.applied.map(migration => migration.version)).toEqual([1, 2]);
     expect(result.baselineApplied).toBe(false);
-    expect(getUserVersion(database)).toBe(1);
+    expect(getUserVersion(database)).toBe(2);
     expect(tableNames(database)).toEqual([
       'config',
       'kline_daily',
@@ -102,21 +102,22 @@ describe('迁移执行器', () => {
     const result = runMigrations(database, { isNewDatabase: false });
 
     expect(result.baselineApplied).toBe(true);
-    expect(result.applied).toEqual([]);
+    expect(result.applied.map(migration => migration.version)).toEqual([2]);
     expect(result.fromVersion).toBe(1);
-    expect(getUserVersion(database)).toBe(1);
+    expect(result.toVersion).toBe(2);
+    expect(getUserVersion(database)).toBe(2);
     expect(tableNames(database)).toEqual(tablesBefore);
 
     const rows = database.exec('SELECT COUNT(*) FROM watchlist_stocks');
     expect(Number(rows[0].values[0][0])).toBe(1);
   });
 
-  it('空库按新库处理，执行首版迁移', () => {
+  it('空库按新库处理，执行全部迁移', () => {
     const result = runMigrations(database, { isNewDatabase: false });
 
-    expect(result.applied.map(migration => migration.version)).toEqual([1]);
+    expect(result.applied.map(migration => migration.version)).toEqual([1, 2]);
     expect(result.baselineApplied).toBe(false);
-    expect(getUserVersion(database)).toBe(1);
+    expect(getUserVersion(database)).toBe(2);
   });
 
   it('已是最新版本时不产生任何变更', () => {
@@ -126,15 +127,81 @@ describe('迁移执行器', () => {
 
     expect(result.applied).toEqual([]);
     expect(result.baselineApplied).toBe(false);
-    expect(result.fromVersion).toBe(1);
-    expect(result.toVersion).toBe(1);
+    expect(result.fromVersion).toBe(2);
+    expect(result.toVersion).toBe(2);
   });
 
-  it('基线场景下没有待执行迁移', () => {
+  it('基线场景下只补执行后续版本迁移', () => {
     runMigrations(database, { isNewDatabase: true });
     setUserVersion(database, 0);
 
-    expect(getPendingMigrations(database, { isNewDatabase: false })).toEqual([]);
+    const pending = getPendingMigrations(database, { isNewDatabase: false });
+    expect(pending.map(migration => migration.version)).toEqual([2]);
+  });
+
+  it('V1 存量库升级到 002 保留自选股数据并放宽阈值约束', () => {
+    const dir = makeMigrationsDir({
+      '001_init.sql': readFileSync(join('sql', 'migrations', '001_init.sql'), 'utf-8'),
+    });
+    runMigrations(database, { isNewDatabase: true, dir });
+    database.run(
+      `INSERT INTO watchlist_stocks
+       (id, stock_code, stock_name, buy_threshold, sell_threshold, monitor_enabled, created_at, updated_at, sort_order)
+       VALUES (7, '600519', '贵州茅台', 10, 20, 1, '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', 5)`
+    );
+    setUserVersion(database, 1);
+
+    const result = runMigrations(database, { isNewDatabase: false });
+
+    expect(result.applied.map(migration => migration.version)).toEqual([2]);
+    expect(getUserVersion(database)).toBe(2);
+
+    const columns = database.exec('PRAGMA table_info(watchlist_stocks)')[0].values;
+    const buyColumn = columns.find(row => row[1] === 'buy_threshold');
+    const sellColumn = columns.find(row => row[1] === 'sell_threshold');
+    expect(buyColumn?.[3]).toBe(0);
+    expect(sellColumn?.[3]).toBe(0);
+
+    const rows = database.exec(
+      `SELECT id, stock_code, stock_name, buy_threshold, sell_threshold,
+              monitor_enabled, created_at, updated_at, sort_order
+       FROM watchlist_stocks WHERE id = 7`
+    );
+    expect(rows[0].values[0]).toEqual([
+      7,
+      '600519',
+      '贵州茅台',
+      10,
+      20,
+      1,
+      '2026-01-01T00:00:00.000Z',
+      '2026-01-02T00:00:00.000Z',
+      5,
+    ]);
+
+    const indexes = database.exec(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'watchlist_stocks'"
+    );
+    const indexNames = indexes[0].values.map(row => String(row[0]));
+    expect(indexNames).toEqual(
+      expect.arrayContaining(['idx_watchlist_stocks_monitor_enabled', 'idx_watchlist_stocks_stock_code'])
+    );
+
+    database.run(
+      `INSERT INTO watchlist_stocks
+       (stock_code, stock_name, buy_threshold, sell_threshold, monitor_enabled, created_at, updated_at, sort_order)
+       VALUES ('000001', '平安银行', NULL, NULL, 0, 'now', 'now', 6)`
+    );
+    const inserted = database.exec(
+      "SELECT id, buy_threshold, sell_threshold FROM watchlist_stocks WHERE stock_code = '000001'"
+    );
+    expect(inserted[0].values[0]).toEqual([8, null, null]);
+
+    const second = runMigrations(database, { isNewDatabase: false });
+    expect(second.applied).toEqual([]);
+    expect(getUserVersion(database)).toBe(2);
+    const count = database.exec('SELECT COUNT(*) FROM watchlist_stocks');
+    expect(Number(count[0].values[0][0])).toBe(2);
   });
 
   it('按版本号升序执行跨版本迁移', () => {

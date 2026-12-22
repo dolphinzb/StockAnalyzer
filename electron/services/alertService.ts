@@ -53,10 +53,20 @@ export function checkAndTriggerAlert(stock: WatchlistStock, currentPrice: number
   if (!stock.monitorEnabled) {
     return;
   }
+  const buyThreshold = stock.buyThreshold;
+  const sellThreshold = stock.sellThreshold;
+  if (
+    typeof buyThreshold !== 'number' ||
+    typeof sellThreshold !== 'number' ||
+    !Number.isFinite(buyThreshold) ||
+    !Number.isFinite(sellThreshold)
+  ) {
+    return;
+  }
 
-  const alertType = currentPrice <= stock.buyThreshold
+  const alertType = currentPrice <= buyThreshold
     ? 'BUY' as const
-    : currentPrice >= stock.sellThreshold
+    : currentPrice >= sellThreshold
       ? 'SELL' as const
       : null;
 
@@ -73,7 +83,7 @@ export function checkAndTriggerAlert(stock: WatchlistStock, currentPrice: number
     return;
   }
 
-  const threshold = alertType === 'BUY' ? stock.buyThreshold : stock.sellThreshold;
+  const threshold = alertType === 'BUY' ? buyThreshold : sellThreshold;
 
   const alert: Alert = {
     stockCode: stock.stockCode,

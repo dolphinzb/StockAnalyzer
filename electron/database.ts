@@ -17,6 +17,7 @@ import type {
   SubIndicatorType,
 } from '../shared/types';
 import { DEFAULT_INDICATORS_CONFIG, DEFAULT_MA_CONFIG, getQuoteEndpoint } from '../shared/types';
+import { validateThresholdState } from '../shared/utils/watchlistThresholds';
 import { getUserVersion, getPendingMigrations, runMigrations } from './migrations';
 import { recalculateBalancesFrom } from './services/fundService';
 import {
@@ -38,8 +39,8 @@ export interface WatchlistStock {
   id: number;
   stockCode: string;
   stockName: string;
-  buyThreshold: number;
-  sellThreshold: number;
+  buyThreshold: number | null;
+  sellThreshold: number | null;
   monitorEnabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -53,16 +54,16 @@ export interface WatchlistStock {
 export interface AddStockInput {
   stockCode: string;
   stockName: string;
-  buyThreshold: number;
-  sellThreshold: number;
+  buyThreshold: number | null;
+  sellThreshold: number | null;
 }
 
 /**
  * 更新股票输入类型
  */
 export interface UpdateStockInput {
-  buyThreshold?: number;
-  sellThreshold?: number;
+  buyThreshold?: number | null;
+  sellThreshold?: number | null;
   monitorEnabled?: boolean;
 }
 
@@ -602,8 +603,8 @@ function rowToWatchlistStock(row: SqlValue[]): WatchlistStock {
     id: row[0] as number,
     stockCode: row[1] as string,
     stockName: row[2] as string,
-    buyThreshold: row[3] as number,
-    sellThreshold: row[4] as number,
+    buyThreshold: row[3] === null ? null : (row[3] as number),
+    sellThreshold: row[4] === null ? null : (row[4] as number),
     monitorEnabled: row[5] === 1,
     createdAt: row[6] as string,
     updatedAt: row[7] as string,
@@ -630,11 +631,17 @@ export function getStockByCode(stockCode: string): WatchlistStock | null {
 }
 
 export function addStock(input: AddStockInput): WatchlistStock {
+  const buyThreshold = input.buyThreshold ?? null;
+  const sellThreshold = input.sellThreshold ?? null;
+  const thresholdError = validateThresholdState(buyThreshold, sellThreshold, false);
+  if (thresholdError) {
+    throw new Error(`INVALID_THRESHOLD: ${thresholdError}`);
+  }
   const now = new Date().toISOString();
   execute(
     `INSERT INTO watchlist_stocks (stock_code, stock_name, buy_threshold, sell_threshold, monitor_enabled, created_at, updated_at, sort_order)
      VALUES (?, ?, ?, ?, 0, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM watchlist_stocks))`,
-    [input.stockCode, input.stockName, input.buyThreshold, input.sellThreshold, now, now]
+    [input.stockCode, input.stockName, buyThreshold, sellThreshold, now, now]
   );
   const inserted = getStockByCode(input.stockCode);
   if (!inserted) {
@@ -647,6 +654,14 @@ export function updateStock(id: number, input: UpdateStockInput): WatchlistStock
   const existing = getWatchlistById(id);
   if (!existing) {
     return null;
+  }
+  const nextBuy = input.buyThreshold !== undefined ? input.buyThreshold : existing.buyThreshold;
+  const nextSell = input.sellThreshold !== undefined ? input.sellThreshold : existing.sellThreshold;
+  const nextMonitor =
+    input.monitorEnabled !== undefined ? input.monitorEnabled : existing.monitorEnabled;
+  const thresholdError = validateThresholdState(nextBuy, nextSell, nextMonitor);
+  if (thresholdError) {
+    throw new Error(`INVALID_THRESHOLD: ${thresholdError}`);
   }
   const now = new Date().toISOString();
   const updates: string[] = ['updated_at = ?'];

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 股票列表页：浏览本地行情库 market_data.db 的证券名录（不含实时行情）。
- * 数据只经 market:securities:list 获取；加入自选复用 StockEditor 填写阈值。
+ * 数据只经 market:securities:list 获取；加入自选复用 StockEditor 按需填写阈值。
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import Modal from '../components/Modal.vue';

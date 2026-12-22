@@ -34,8 +34,8 @@ interface WatchlistStock {
   id: number;
   stockCode: string;
   stockName: string;
-  buyThreshold: number;
-  sellThreshold: number;
+  buyThreshold: number | null;
+  sellThreshold: number | null;
   monitorEnabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -45,13 +45,13 @@ interface WatchlistStock {
 interface AddStockInput {
   stockCode: string;
   stockName: string;
-  buyThreshold: number;
-  sellThreshold: number;
+  buyThreshold: number | null;
+  sellThreshold: number | null;
 }
 
 interface UpdateStockInput {
-  buyThreshold?: number;
-  sellThreshold?: number;
+  buyThreshold?: number | null;
+  sellThreshold?: number | null;
   monitorEnabled?: boolean;
 }
 

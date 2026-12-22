@@ -54,6 +54,7 @@ import {
   recordSuccessfulRealtimeQuotes,
   sendIndexUpdate,
 } from '../../electron/services/priceFetcher';
+import { checkAndTriggerAlert } from '../../electron/services/alertService';
 
 const PREVIOUS_DAY = '2026-11-26';
 const TIMESTAMP = '2026-11-27T08:00:00.000Z';
@@ -258,6 +259,34 @@ describe('publishQuoteUpdates', () => {
     publishQuoteUpdates([stock('600519')], []);
 
     expect(mocks.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('alertService 空阈值安全', () => {
+  it('监控开启但任一阈值为空时不触发告警', () => {
+    checkAndTriggerAlert(
+      { ...stock('600600', true), buyThreshold: null, sellThreshold: 20 },
+      1
+    );
+    checkAndTriggerAlert(
+      { ...stock('600601', true), buyThreshold: null, sellThreshold: null },
+      1
+    );
+
+    expect(mocks.send).not.toHaveBeenCalledWith('alert:trigger', expect.anything());
+  });
+
+  it('阈值完整合法时仍按原规则触发告警', () => {
+    checkAndTriggerAlert(
+      { ...stock('600602', true), buyThreshold: 10, sellThreshold: 20 },
+      9
+    );
+
+    expect(mocks.send).toHaveBeenCalledWith('alert:trigger', expect.objectContaining({
+      stockCode: '600602',
+      alertType: 'BUY',
+      threshold: 10,
+    }));
   });
 });
 

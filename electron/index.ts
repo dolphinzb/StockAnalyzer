@@ -418,24 +418,20 @@ ipcMain.handle('watchlist:get', () => {
 handleValidated('watchlist:add', SCHEMAS.watchlistAdd, (_event, input: AddStockInput) => {
   log.info('IPC: watchlist:add', JSON.stringify(input));
   try {
-    if (input.sellThreshold <= input.buyThreshold) {
-      throw new Error('INVALID_THRESHOLD: 卖出阈值必须高于买入阈值');
-    }
-    return addStock(input);
+    return addStock({
+      ...input,
+      buyThreshold: input.buyThreshold ?? null,
+      sellThreshold: input.sellThreshold ?? null,
+    });
   } catch (error) {
     log.error('IPC watchlist:add error:', error);
     throw error;
   }
 });
 
-ipcMain.handle('watchlist:update', (_event, id: number, updates: UpdateStockInput) => {
+handleValidated('watchlist:update', SCHEMAS.watchlistUpdate, (_event, id: number, updates: UpdateStockInput) => {
   log.info('IPC: watchlist:update', id, JSON.stringify(updates));
   try {
-    if (updates.buyThreshold !== undefined && updates.sellThreshold !== undefined) {
-      if (updates.sellThreshold <= updates.buyThreshold) {
-        throw new Error('INVALID_THRESHOLD: 卖出阈值必须高于买入阈值');
-      }
-    }
     const result = updateStock(id, updates);
     if (!result) {
       throw new Error('STOCK_NOT_FOUND');

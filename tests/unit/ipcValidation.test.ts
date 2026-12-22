@@ -222,6 +222,52 @@ describe('关键通道 schema', () => {
     expect(() => validateArgs('watchlist:add', SCHEMAS.watchlistAdd, [{ ...valid, stockCode: '' }])).toThrow(/input.stockCode/);
     expect(() => validateArgs('watchlist:add', SCHEMAS.watchlistAdd, [{ ...valid, stockCode: 'sh 600519' }])).toThrow(/格式不合法/);
   });
+
+  it('watchlist:add 接受缺省或 null 阈值并拒绝非正数', () => {
+    const base = { stockCode: '600519', stockName: '贵州茅台' };
+    expect(() => validateArgs('watchlist:add', SCHEMAS.watchlistAdd, [base])).not.toThrow();
+    expect(() =>
+      validateArgs('watchlist:add', SCHEMAS.watchlistAdd, [
+        { ...base, buyThreshold: null, sellThreshold: null },
+      ])
+    ).not.toThrow();
+    expect(() =>
+      validateArgs('watchlist:add', SCHEMAS.watchlistAdd, [{ ...base, buyThreshold: 0 }])
+    ).toThrow(/input.buyThreshold/);
+    expect(() =>
+      validateArgs('watchlist:add', SCHEMAS.watchlistAdd, [{ ...base, sellThreshold: -1 }])
+    ).toThrow(/input.sellThreshold/);
+  });
+
+  it('watchlist:update 校验 id、可空阈值与 monitorEnabled 并保留显式 null', () => {
+    expect(validateArgs('watchlist:update', SCHEMAS.watchlistUpdate, [
+      1,
+      { buyThreshold: null, sellThreshold: null },
+    ])).toEqual([1, { buyThreshold: null, sellThreshold: null }]);
+    expect(validateArgs('watchlist:update', SCHEMAS.watchlistUpdate, [
+      2,
+      { buyThreshold: 10, sellThreshold: 20, monitorEnabled: true },
+    ])).toEqual([2, { buyThreshold: 10, sellThreshold: 20, monitorEnabled: true }]);
+
+    expect(() =>
+      validateArgs('watchlist:update', SCHEMAS.watchlistUpdate, [0, {}])
+    ).toThrow(/^id/);
+    expect(() =>
+      validateArgs('watchlist:update', SCHEMAS.watchlistUpdate, [1, { buyThreshold: '10' }])
+    ).toThrow(/updates\.buyThreshold/);
+    expect(() =>
+      validateArgs('watchlist:update', SCHEMAS.watchlistUpdate, [1, { monitorEnabled: 'yes' }])
+    ).toThrow(/updates\.monitorEnabled/);
+  });
+
+  it('optionalNullable 保留 undefined 与 null，仅对其它值走内层校验', () => {
+    const validator = v.optionalNullable(v.number('amount', { positive: true }));
+    expect(validator(undefined)).toBeUndefined();
+    expect(validator(null)).toBeNull();
+    expect(validator(3)).toBe(3);
+    expect(() => validator(0)).toThrow(/amount/);
+    expect(() => validator('3')).toThrow(/amount/);
+  });
 });
 
 describe('证券名录查询入参校验', () => {

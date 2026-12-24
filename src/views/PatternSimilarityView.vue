@@ -7,7 +7,9 @@
  *   → analysis:pattern-similarity:run（主进程全市场/本股扫描）
  *   → 命中列表 → 点击命中加载片段预览 + 扇形图 + 统计表
  *
- * 文案约束：一律使用「相似历史片段后续行情分布」，不出现「预测概率 / 上涨概率 / 预测区间」。
+ * 文案口径分两套、互不混用：
+ * - 历史相似样本区块：一律使用「相似历史片段后续行情分布」，不出现「预测概率 / 上涨概率 / 预测区间」
+ * - 模型预测区块：标注「模型基于历史形态特征训练的 10 日收益分位与上涨占比」，描述性统计、非投资建议
  */
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import KlineChartPanel from '../components/KlineChartPanel.vue';
@@ -26,6 +28,7 @@ import type {
   SecuritiesDirectoryItem,
   SimilarityHit,
 } from '../../shared/types';
+import type { ForecastResult } from '../../shared/analysis/forecastTypes';
 
 defineOptions({
   name: 'PatternSimilarityView',
@@ -39,11 +42,13 @@ declare global {
 
 const store = usePatternSimilarityStore();
 
-// ----------------- 区块折叠状态 -----------------
-type SectionKey = 'current' | 'stats' | 'fan' | 'hits' | 'preview' | 'industry' | 'conditions' | 'notes';
+// ----------------- 区块折叠状态（九个区块） -----------------
+type SectionKey = 'current' | 'forecast' | 'stats' | 'fan' | 'hits' | 'preview' | 'industry' | 'conditions' | 'notes';
 
+/** 默认展开：当前形态、10 日收益预测、周期统计、相似历史片段后续行情分布 */
 const DEFAULT_SECTION_OPEN: Readonly<Record<SectionKey, boolean>> = {
   current: true,
+  forecast: true,
   stats: true,
   fan: true,
   hits: false,
@@ -350,6 +355,21 @@ const comparisonRows = computed(() =>
   (store.result?.comparison ?? []).filter(row => row.bucket === 'overall')
 );
 const baselineAvailable = computed(() => store.result?.baseline.available === true);
+const forecast = computed<ForecastResult | null>(() => store.result?.forecast ?? null);
+const forecastPrediction = computed(() => forecast.value?.prediction ?? null);
+
+/** 预测区块标题行副标题摘要（折叠时也可见） */
+const forecastSubtitle = computed(() => {
+  const f = forecast.value;
+  if (!f) return '';
+  if (!f.available || !f.prediction) {
+    return `预测不可用${f.unavailable?.reason ? `：${f.unavailable.reason}` : ''}`;
+  }
+  const p = f.prediction;
+  const wr = p.winRate === null ? '胜率不可用（模型内部不一致）' : `上涨占比 ${formatPercent(p.winRate)}`;
+  const delta = formatWinRateDelta(p.winRateDelta);
+  return `10 日中位数 ${formatPercent(p.median)} · ${wr} · 胜率差 ${delta} · 模型 ${f.modelVersion ?? '—'}`;
+});
 
 /** 基线在各周期上的胜率（基线不可用时为 null） */
 function baselineWinRate(horizon: number): number | null {
@@ -599,6 +619,69 @@ onBeforeUnmount(() => {
           :zones="currentZones"
         />
       </div>
+    </details>
+
+    <!-- 10 日收益预测（首要结论，位于「当前形态」之后） -->
+    <details v-if="store.result" class="panel forecast-panel" :open="sectionOpen.forecast" @toggle="onSectionToggle('forecast', $event)">
+      <summary class="section-header">
+        <h2 class="section-title">10 日收益预测</h2>
+        <span class="section-subtitle">{{ forecastSubtitle }}</span>
+      </summary>
+
+      <template v-if="forecast && forecast.available && forecastPrediction">
+        <div class="forecast-grid">
+          <div class="forecast-cell">
+            <span class="forecast-label">p10</span>
+            <span class="forecast-value">{{ formatPercent(forecastPrediction.p10) }}</span>
+          </div>
+          <div class="forecast-cell">
+            <span class="forecast-label">p25</span>
+            <span class="forecast-value">{{ formatPercent(forecastPrediction.p25) }}</span>
+          </div>
+          <div class="forecast-cell forecast-cell-primary">
+            <span class="forecast-label">中位数 (p50)</span>
+            <span class="forecast-value">{{ formatPercent(forecastPrediction.median) }}</span>
+          </div>
+          <div class="forecast-cell">
+            <span class="forecast-label">p75</span>
+            <span class="forecast-value">{{ formatPercent(forecastPrediction.p75) }}</span>
+          </div>
+          <div class="forecast-cell">
+            <span class="forecast-label">p90</span>
+            <span class="forecast-value">{{ formatPercent(forecastPrediction.p90) }}</span>
+          </div>
+          <div class="forecast-cell">
+            <span class="forecast-label">均值</span>
+            <span class="forecast-value">{{ formatPercent(forecastPrediction.mean) }}</span>
+          </div>
+          <div class="forecast-cell">
+            <span class="forecast-label">上涨占比</span>
+            <span class="forecast-value">
+              <template v-if="forecastPrediction.winRate !== null">{{ formatPercent(forecastPrediction.winRate) }}</template>
+              <template v-else class="forecast-unavailable">胜率不可用（模型内部不一致）</template>
+            </span>
+          </div>
+          <div class="forecast-cell">
+            <span class="forecast-label">胜率差（vs 基线 10 日）</span>
+            <span class="forecast-value">
+              <template v-if="forecastPrediction.winRate !== null">{{ formatWinRateDelta(forecastPrediction.winRateDelta) }}</template>
+              <template v-else>—</template>
+            </span>
+          </div>
+        </div>
+        <p class="hint" v-if="forecastPrediction.quantilesMonotonicAdjusted">
+          本次分位数输出发生过单调化修正。
+        </p>
+        <p class="hint">
+          模型 {{ forecast.modelVersion }} · 训练截止 {{ forecast.trainedUntil }} ·
+          基于历史形态特征训练得到的 10 日收益分位与上涨占比，样本外时间切分评估下的描述性输出，
+          不是对未来概率的承诺、不构成投资建议；前复权因子依赖未来分红送转，存在轻微前视。
+          <span v-if="forecast.evalSummary">评估区间 {{ forecast.evalSummary.evalStart }} ~ {{ forecast.evalSummary.evalEnd }}，按周时间块 {{ forecast.evalSummary.weeklyBlockCount }} 个。</span>
+        </p>
+      </template>
+      <p v-else class="hint hint-warning">
+        预测不可用：{{ forecast?.unavailable?.reason ?? '模型未加载' }}
+      </p>
     </details>
 
     <!-- 统计表（放在分布图上方：先看关键数字，再看形状） -->
@@ -863,9 +946,19 @@ onBeforeUnmount(() => {
           （同一标的多个窗口、同行业标的共享行业冲击），对照表中的区间为描述性统计，不作为显著性结论。
         </li>
         <li>
-          页面不提供超额收益与市场基准：胜率是<strong>历史样本占比</strong>，不是对未来概率的承诺；
-          绝对收益未扣除大盘涨跌，牛熊环境下会整体偏高或偏低。
+          页面不提供超额收益与市场基准：绝对收益未扣除大盘涨跌，牛熊环境下会整体偏高或偏低。
           本次扫描 {{ diagnostics?.scannedStocks ?? 0 }} 只标的，基线样本 {{ diagnostics?.baselineSamples ?? 0 }} 条。
+        </li>
+        <li>
+          <strong>历史相似样本口径</strong>（命中列表、周期统计、扇形图、条件分层、同行业对照）：
+          样本来自历史相似片段、不代表未来，胜率是<strong>历史样本占比</strong>而非对未来的概率承诺；
+          本期不提供超额收益与市场基准，行业只用于分组与统计而不参与排序、行业为当前分类因而存在前视偏差，
+          命中样本存在相关性因此区间仅供参考，未按历史 ST 状态过滤。
+        </li>
+        <li>
+          <strong>模型预测口径</strong>（上方「10 日收益预测」区块）：
+          模型基于历史形态特征训练得到 10 日收益分位与上涨占比，是样本外时间切分验证下的描述性输出，
+          不是对未来概率的承诺、不构成投资建议；训练截止日与前复权因子依赖未来分红送转带来的轻微前视已在区块内标注。
         </li>
       </ul>
     </details>
@@ -1227,5 +1320,43 @@ onBeforeUnmount(() => {
     line-height: 1.7;
     color: var(--text-secondary);
   }
+}
+
+.forecast-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.forecast-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color-light);
+  border-radius: var(--radius-sm);
+}
+
+.forecast-cell-primary {
+  border-color: var(--color-primary, var(--border-color-strong));
+}
+
+.forecast-label {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.forecast-value {
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.forecast-unavailable {
+  font-size: var(--font-size-xs);
+  font-weight: 400;
+  color: var(--color-warning-dark, #92400e);
 }
 </style>

@@ -12,6 +12,8 @@
  * - 行业只用于「同行业 vs 非同行业」分组对照，不进入 `score`、不影响排序（design D13）
  * - 计算是同步的（better-sqlite3 同步驱动）；进度由回调推送，取消按检查点生效
  */
+import fs from 'fs';
+import path from 'path';
 import type {
   BaselineComparison,
   BaselineStats,
@@ -51,6 +53,19 @@ import {
   type IndexedCandidate,
   type SimilarityBar,
 } from '../../shared/analysis/similarity';
+import { extractForecastFeatures } from '../../shared/analysis/forecastFeatures';
+import {
+  loadForecastModel,
+  predictForecast,
+  type ForecastModel,
+} from '../../shared/analysis/forecastModel';
+import {
+  FORECAST_FULL_PRIOR_BARS,
+  FORECAST_HORIZON,
+  type ForecastModelArtifact,
+  type ForecastResult,
+  type ForecastUnavailable,
+} from '../../shared/analysis/forecastTypes';
 import { isSameIndustry } from '../../shared/utils/securities';
 import type { MarketDatabase } from '../marketDatabaseCore';
 import {
@@ -77,6 +92,91 @@ const STOCK_SCOPE_BASELINE_CAP = 300;
 
 /** 运行中的检索（用于取消） */
 const activeRuns = new Map<string, { cancelled: boolean }>();
+
+/** 模型产物路径（相对编译产物 dist-electron/electron/services 与源码 electron/services 均为 ../../shared/analysis/model） */
+const FORECAST_MODEL_PATH = path.join(__dirname, '..', '..', 'shared', 'analysis', 'model', 'pattern-return-forecast.v1.json');
+
+/** worker 内模块作用域缓存：每次检索新建 worker，天然不跨请求缓存旧版本 */
+let cachedForecastModel: ForecastModel | ForecastUnavailable | null = null;
+
+/** 读取并校验模型产物；缺失或损坏时返回可读降级信息 */
+function loadForecastModelOnce(artifactOverride?: unknown): ForecastModel | ForecastUnavailable {
+  if (artifactOverride !== undefined) {
+    return loadForecastModel(artifactOverride);
+  }
+  if (cachedForecastModel) {
+    return cachedForecastModel;
+  }
+  let artifact: unknown;
+  try {
+    artifact = JSON.parse(fs.readFileSync(FORECAST_MODEL_PATH, 'utf8'));
+  } catch {
+    cachedForecastModel = { code: 'MODEL_MISSING', reason: '预测模型产物缺失或无法解析' };
+    return cachedForecastModel;
+  }
+  cachedForecastModel = loadForecastModel(artifact);
+  return cachedForecastModel;
+}
+
+/** 计算当前形态的 10 日收益预测（任何失败只降级 forecast，不影响检索） */
+function computeForecast(
+  bars: readonly SimilarityBar[],
+  window: CandidateWindow,
+  windowLength: number,
+  baselineWinRate: number | null,
+  artifactOverride?: unknown
+): ForecastResult {
+  const model = loadForecastModelOnce(artifactOverride);
+  const fromModel = (artifact: ForecastModelArtifact | null): Pick<ForecastResult, 'modelVersion' | 'trainedUntil' | 'evalSummary'> => ({
+    modelVersion: artifact?.modelVersion ?? null,
+    trainedUntil: artifact?.trainedUntil ?? null,
+    evalSummary: artifact?.evalSummary ?? null,
+  });
+
+  if ('code' in model) {
+    return {
+      available: false,
+      prediction: null,
+      unavailable: model,
+      ...fromModel(null),
+    };
+  }
+
+  let features: number[];
+  try {
+    features = extractForecastFeatures(bars, window);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      available: false,
+      prediction: null,
+      unavailable: { code: 'INSUFFICIENT_HISTORY', reason },
+      ...fromModel(model.artifact),
+    };
+  }
+
+  const prediction = predictForecast(model, features, windowLength);
+  if ('code' in prediction) {
+    return {
+      available: false,
+      prediction: null,
+      unavailable: prediction,
+      ...fromModel(model.artifact),
+    };
+  }
+
+  const winRateDelta =
+    prediction.winRate !== null && baselineWinRate !== null
+      ? prediction.winRate - baselineWinRate
+      : null;
+
+  return {
+    available: true,
+    prediction: { ...prediction, winRateDelta },
+    unavailable: null,
+    ...fromModel(model.artifact),
+  };
+}
 
 /**
  * 最近一次检索的命中缓存（仅保留 1 份）
@@ -199,6 +299,8 @@ export interface PatternSimilarityRunOptions {
   shouldCancel?: () => boolean;
   /** 时钟（便于测试） */
   now?: () => number;
+  /** 预测模型产物覆盖（仅测试注入；运行时省略则从磁盘加载） */
+  forecastArtifact?: unknown;
 }
 
 /** 累计基线样本 */
@@ -619,6 +721,22 @@ export function runPatternSimilarity(options: PatternSimilarityRunOptions): Patt
 
   const baseline = buildBaselineStats(baselineOverall, baselineByTrend, request.horizons);
 
+  // 预测基线胜率取自本次检索 baseline 的 10 日桶（horizons 不含 10 或基线不可用时为 null）
+  const baseline10 = baseline.overall.find(stat => stat.horizon === FORECAST_HORIZON);
+  const baselineWinRate = baseline.available && baseline10 ? baseline10.winRate : null;
+  const forecast = computeForecast(
+    currentBars,
+    currentWindow,
+    request.windowLength,
+    baselineWinRate,
+    options.forecastArtifact
+  );
+  if (!forecast.available && forecast.unavailable) {
+    warnings.push(`10 日收益预测不可用：${forecast.unavailable.reason}`);
+  } else if (forecast.available && currentWindow.startIndex < FORECAST_FULL_PRIOR_BARS) {
+    warnings.push('当前形态窗口之前不足 60 根 K 线，量比与 60 日高低点按可用区段计算');
+  }
+
   const comparison: BaselineComparison[] = [];
   if (baseline.available) {
     comparison.push(...compareToBaseline(aggregate, baselineOverall, 'overall'));
@@ -678,6 +796,7 @@ export function runPatternSimilarity(options: PatternSimilarityRunOptions): Patt
     industryComparison,
     baseline,
     comparison,
+    forecast,
     diagnostics: {
       scannedStocks,
       scannedWindows,

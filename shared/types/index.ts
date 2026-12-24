@@ -1,3 +1,5 @@
+import type { ForecastResult } from '../analysis/forecastTypes';
+
 /**
  * 应用版本与运行环境信息
  * 由主进程 `app:info` 通道提供，供界面展示版本号与排障路径
@@ -1898,6 +1900,8 @@ export interface PatternSimilarityResult {
   industryComparison: IndustryPeerComparison[];
   baseline: BaselineStats;
   comparison: BaselineComparison[];
+  /** 形态 10 日收益预测（模型可用时给出分位数与胜率；降级时带不可用原因，不影响检索） */
+  forecast?: ForecastResult;
   diagnostics: {
     scannedStocks: number;
     scannedWindows: number;

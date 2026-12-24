@@ -415,4 +415,102 @@ describe('runPatternSimilarity 集成', () => {
     });
     expect(strict.hits.every(hit => hit.shapeSimilarity >= 0.99)).toBe(true);
   });
+
+  describe('10 日收益预测集成', () => {
+    const bias = (v: number) => ({ kind: 'linear' as const, weight: Array(30).fill(0), bias: v });
+    const zero = () => bias(0);
+    const artifact = {
+      schemaVersion: 1,
+      modelVersion: 'pattern-return-forecast.v1',
+      featureDim: 30,
+      featureNames: [
+        'shape_z_0', 'shape_z_1', 'shape_z_2', 'shape_z_3', 'shape_z_4',
+        'shape_z_5', 'shape_z_6', 'shape_z_7', 'shape_z_8',
+        'shape_slope_0', 'shape_slope_1', 'shape_slope_2', 'shape_slope_3',
+        'window_return', 'max_drawdown', 'volatility', 'avg_amplitude',
+        'volume_ratio', 'avg_close_position',
+        'trend_up', 'trend_down', 'trend_flat',
+        'vol_low', 'vol_mid', 'vol_high',
+        'volume_shrink', 'volume_normal', 'volume_expand',
+        'dist_to_60d_high', 'dist_to_60d_low',
+      ],
+      featureMean: Array(30).fill(0),
+      featureStd: Array(30).fill(1),
+      headStructure: 'linear',
+      heads: {
+        p10: bias(-0.05), p25: bias(-0.02), p50: bias(0.01),
+        p75: bias(0.04), p90: bias(0.08), mean: bias(0.02),
+        winRate: bias(Math.log(0.6 / 0.4)),
+      },
+      supportedWindowLengths: [10, 20, 40],
+      trainedRange: { start: '1990-12-19', end: '2026-12-22' },
+      trainedUntil: '2026-12-22',
+      evalSummary: {
+        evalStart: '2023-01-01', evalEnd: '2026-12-22', weeklyBlockCount: 100,
+        pinballLossInterval: [0.02, 0.03], winRateLiftInterval: null,
+        byWindowLength: [], trainingBaselineWinRate: null, caveat: '描述性统计',
+      },
+    };
+
+    it('预测结果与本次检索 baseline 的 10 日胜率严格一致', () => {
+      seedPool();
+      const result = runPatternSimilarity({
+        db,
+        request: { stockCode: '600000', windowLength: 20, scope: 'market', horizons: [1, 10] },
+        forecastArtifact: artifact,
+      });
+      expect(result.forecast?.available).toBe(true);
+      const p = result.forecast?.prediction;
+      expect(p).toBeTruthy();
+      const baseline10 = result.baseline.overall.find(stat => stat.horizon === 10);
+      expect(p?.winRateDelta).toBeCloseTo((p?.winRate ?? 0) - (baseline10?.winRate ?? 0), 10);
+      expect(result.forecast?.modelVersion).toBe('pattern-return-forecast.v1');
+      expect(result.forecast?.trainedUntil).toBe('2026-12-22');
+    });
+
+    it('horizons 不含 10 时胜率差为 null，预测胜率本身照常展示', () => {
+      seedPool();
+      const result = runPatternSimilarity({
+        db,
+        request: { stockCode: '600000', windowLength: 20, scope: 'market', horizons: [1, 5] },
+        forecastArtifact: artifact,
+      });
+      expect(result.forecast?.available).toBe(true);
+      expect(result.forecast?.prediction?.winRate).not.toBeNull();
+      expect(result.forecast?.prediction?.winRateDelta).toBeNull();
+    });
+
+    it('窗口长度未训练时预测降级，但检索与统计照常返回', () => {
+      seedPool();
+      const result = runPatternSimilarity({
+        db,
+        request: { stockCode: '600000', windowLength: 20, scope: 'market', horizons: [1, 10] },
+        forecastArtifact: { ...artifact, supportedWindowLengths: [10, 40] },
+      });
+      expect(result.forecast?.available).toBe(false);
+      expect(result.forecast?.unavailable?.code).toBe('WINDOW_LENGTH_UNSUPPORTED');
+      expect(result.totalHits).toBeGreaterThan(0);
+      expect(result.warnings.some(w => w.includes('预测不可用'))).toBe(true);
+    });
+
+    it('模型产物缺失时预测降级，不改变命中与统计', () => {
+      seedPool();
+      const result = runPatternSimilarity({
+        db,
+        request: { stockCode: '600000', windowLength: 20, scope: 'market', horizons: [1, 10] },
+        forecastArtifact: { schemaVersion: 999 },
+      });
+      expect(result.forecast?.available).toBe(false);
+      expect(result.forecast?.unavailable?.code).toBe('MODEL_INVALID');
+      expect(result.totalHits).toBeGreaterThan(0);
+    });
+
+    it('同参数两次检索预测结果完全一致', () => {
+      seedPool();
+      const req = { stockCode: '600000', windowLength: 20, scope: 'market' as const, horizons: [1, 10] };
+      const first = runPatternSimilarity({ db, request: req, forecastArtifact: artifact });
+      const second = runPatternSimilarity({ db, request: req, forecastArtifact: artifact });
+      expect(first.forecast?.prediction).toEqual(second.forecast?.prediction);
+    });
+  });
 });

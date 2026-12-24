@@ -68,3 +68,6 @@ graphify*/
 .superpowers/
 
 .screenshots/
+
+# 形态预测离线训练的中间特征分片（体积大，可重新导出）
+scripts/train-pattern-return-model/data/

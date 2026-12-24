@@ -10,7 +10,7 @@
     "dev:vite": "vite",
     "dev:electron": "npm run build:electron && electron .",
     "build": "npm run build:electron && vite build",
-    "build:electron": "node scripts/copy-migrations.mjs && tsc -p tsconfig.node.json",
+    "build:electron": "node scripts/copy-migrations.mjs && node scripts/copy-forecast-model.mjs && tsc -p tsconfig.node.json",
     "deploy": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-and-deploy.ps1",
     "preview": "vite preview",
     "test": "vitest run",
